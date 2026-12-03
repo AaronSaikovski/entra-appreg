@@ -1,3 +1,6 @@
+using Azure.Core;
+using Azure.Core.Pipeline;
+
 /// <summary>Resolved settings for a new API scope.</summary>
 sealed record ScopeSettings(
     string Name, bool UserConsent, bool Enabled,
@@ -76,6 +79,9 @@ sealed record SecretLifetime(DateTimeOffset? Start, DateTimeOffset End);
 
 /// <summary>Where to store the secret in Key Vault.</summary>
 sealed record VaultTarget(string Uri, string Name);
+
+/// <summary>How create reaches Key Vault: the credential, and an optional transport (a test hook).</summary>
+sealed record KeyVaultAccess(TokenCredential Credential, HttpPipelineTransport? Transport = null);
 
 /// <summary>A secret created by addPassword.</summary>
 sealed record CreatedSecret(string Description, string? KeyId, string Value, DateTimeOffset? Start, DateTimeOffset End);

@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Azure.Core;
 
 /// <summary>The command implementations.</summary>
 static class Workflows
@@ -304,7 +305,8 @@ static class Workflows
         TextWriter stderr,
         string reportDirectory,
         bool stdoutIsRedirected = true,
-        string? secureRecoveryDirectory = null)
+        string? secureRecoveryDirectory = null,
+        KeyVaultAccess? keyVault = null)
     {
         if (options["appid"] is { } reference && reference != "no-id")
         {
@@ -328,6 +330,10 @@ static class Workflows
         ScopeSettings? scope = ScopeSettings.Resolve(options, name, usage: true);
         SecretLifetime? lifetime = ResolveLifetime(options);
         VaultTarget? vault = ResolveVault(options);
+        // The Key Vault token (az, about a second) is fetched now so it overlaps the Graph checks below,
+        // and is awaited before anything is created so a sign-in problem changes nothing.
+        KeyVaultAccess? vaultAccess = vault is null ? null : keyVault ?? new KeyVaultAccess(AzureCli.CreateCredential());
+        Task<AccessToken>? vaultTokenTask = vaultAccess is null ? null : AzureCli.GetTokenAsync(vaultAccess.Credential, AzureCli.VaultScope);
 
         string filter = Uri.EscapeDataString($"displayName eq '{name.Replace("'", "''")}'");
         PageResult duplicates = await graph.GetPagesAsync($"applications?$filter={filter}&$select=id&$top=1", limit: 1);
@@ -336,7 +342,7 @@ static class Workflows
             throw new UsageException($"An app registration named {TextUtil.DebugQuote(name)} already exists in this tenant. Choose a different --name, or use --appid to reference an existing registration.");
         }
         (string tenantId, _) = await graph.GetTenantAsync();
-        string? vaultToken = vault is null ? null : await AzureCli.GetTokenAsync(AzureCli.VaultResource);
+        AccessToken? vaultToken = vaultTokenTask is null ? null : await vaultTokenTask;
         if (redirects.Count == 0)
         {
             stderr.WriteLine("Warning: no --redirect-urls given. The app cannot sign anyone in until a SPA redirect URI is added (Entra admin center > App registrations > Authentication).");
@@ -400,7 +406,7 @@ static class Workflows
             string value = JsonUtil.Required(reply, "secretText");
             string? keyId = JsonUtil.Str(reply, "keyId");
 
-            if (vault is not null && vaultToken is not null)
+            if (vault is not null && vaultAccess is not null && vaultToken is { } token)
             {
                 var tags = new Dictionary<string, string>(StringComparer.Ordinal) { ["entra-client-id"] = clientId };
                 if (keyId is not null)
@@ -409,7 +415,8 @@ static class Workflows
                 }
                 try
                 {
-                    vaultId = await KeyVault.SetSecretAsync(vault.Uri, vaultToken, vault.Name, value, lifetime.End, lifetime.Start, tags);
+                    vaultId = await KeyVault.SetSecretAsync(
+                        vault.Uri, new StaticTokenCredential(token), vault.Name, value, lifetime.End, lifetime.Start, tags, vaultAccess.Transport);
                 }
                 catch (AppException ex)
                 {

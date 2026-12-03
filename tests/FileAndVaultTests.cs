@@ -10,6 +10,34 @@ static class ReportTests
         Assert.Equal("CON_", Reports.FileStem(" CON. "));
         Assert.Equal("_My-App_", Reports.FileStem("../My App?"));
         Assert.Equal("app-registration", Reports.FileStem("..."));
+        foreach ((string name, string stem) in (ValueTuple<string, string>[])[
+                     ("COM1", "COM1_"), ("lpt9", "lpt9_"), ("NUL", "NUL_"), ("aux", "aux_"), ("PRN", "PRN_"),
+                     ("COM0", "COM0"), ("CONSOLE", "CONSOLE"), ("Café Ünïcode", "Caf_-_n_code")])
+        {
+            Assert.Equal(stem, Reports.FileStem(name), $"stem for {name}");
+        }
+    }
+
+    public static void NumberedNamesRunOutWithAnError()
+    {
+        using var directory = new TempDirectory();
+        File.Create(Path.Combine(directory.Path, "full.txt")).Dispose();
+        for (int suffix = 1; suffix <= 10_000; suffix++)
+        {
+            File.Create(Path.Combine(directory.Path, $"full-{suffix}.txt")).Dispose();
+        }
+
+        AppException error = Assert.Throws<AppException>(() => Reports.WriteReport(directory.Path, "full", "contents"));
+
+        Assert.Contains("exhausted", error.Message);
+    }
+
+    public static void MissingDirectoryIsAReportError()
+    {
+        using var directory = new TempDirectory();
+        AppException error = Assert.Throws<AppException>(() =>
+            Reports.WriteReport(Path.Combine(directory.Path, "missing"), "name", "contents"));
+        Assert.Contains("Could not create report file", error.Message);
     }
 
     public static void SettingsAreExclusiveAndPrivateOnEveryPlatform()
@@ -71,34 +99,66 @@ static class KeyVaultTests
         Assert.False(KeyVault.ValidSecretName(new string('x', 128)), "128 characters is too long");
     }
 
-    public static async Task SecretRequestIsSingleShotAndNeverRedirects()
+    private const string VaultUri = "https://vault-name.vault.azure.net";
+    private static readonly DateTimeOffset Expiry = DateTimeOffset.UnixEpoch.AddDays(20000);
+    private static readonly Dictionary<string, string> Tags = new() { ["entra-client-id"] = "client" };
+
+    private static Task<string> Store(FakeVault vault, DateTimeOffset? notBefore = null) =>
+        KeyVault.SetSecretAsync(VaultUri, new FakeCredential(), "secret-name", "never-log-this", Expiry, notBefore, Tags, vault.Transport());
+
+    public static async Task SecretIsStoredWithOneAuthorizedPut()
     {
-        var tags = new Dictionary<string, string> { ["entra-client-id"] = "client" };
-        DateTimeOffset expiry = DateTimeOffset.UnixEpoch.AddDays(90);
+        var vault = new FakeVault(200,
+            """{"id":"https://vault-name.vault.azure.net/secrets/secret-name/version","value":"never-log-this","attributes":{"enabled":true}}""");
+        DateTimeOffset notBefore = Expiry.AddDays(-30);
 
-        using (var server = new MockServer())
+        string id = await Store(vault, notBefore);
+
+        Assert.Equal("https://vault-name.vault.azure.net/secrets/secret-name/version", id);
+        VaultRequest put = vault.AuthorizedRequests.Single();
+        Assert.Equal("PUT", put.Method);
+        Assert.Equal("/secrets/secret-name", put.Uri.AbsolutePath);
+        Assert.Equal("Bearer vault-token", put.Authorization);
+        JsonNode body = JsonNode.Parse(put.Body)!;
+        Assert.Equal("never-log-this", JsonUtil.Str(body, "value"));
+        Assert.Equal("client", JsonUtil.Str(body["tags"], "entra-client-id"));
+        Assert.Equal(Expiry.ToUnixTimeSeconds(), body["attributes"]!["exp"]!.GetValue<long>());
+        Assert.Equal(notBefore.ToUnixTimeSeconds(), body["attributes"]!["nbf"]!.GetValue<long>());
+        Assert.True(vault.Requests.Count <= 2, "at most the challenge probe plus one PUT");
+    }
+
+    public static async Task VaultErrorsReportOnlyTheStatusAndAreNotRetried()
+    {
+        foreach (int status in (int[])[403, 429, 500, 503])
         {
-            server.On("PUT", "/secrets/secret-name", 201,
-                """{"id":"https://vault.vault.azure.net/secrets/secret-name/version"}""");
-            string id = await KeyVault.SetSecretAsync(
-                server.Uri.TrimEnd('/'), "test-token", "secret-name", "never-log-this", expiry, null, tags);
-            Assert.Equal("https://vault.vault.azure.net/secrets/secret-name/version", id);
+            var vault = new FakeVault(status, """{"error":{"message":"sensitive vault body"}}""");
 
-            IReadOnlyList<RecordedRequest> requests = server.Requests;
-            Assert.Equal(1, requests.Count, "request count");
-            Assert.Equal("Bearer test-token", requests[0].Headers["authorization"]);
-            JsonNode body = JsonNode.Parse(requests[0].Body)!;
-            Assert.Equal("never-log-this", JsonUtil.Str(body, "value"));
-            Assert.Equal("client", JsonUtil.Str(body["tags"], "entra-client-id"));
-        }
+            AppException error = await Assert.ThrowsAsync<AppException>(() => Store(vault));
 
-        using (var redirect = new MockServer())
-        {
-            redirect.On("PUT", "/secrets/secret-name", 302, null, ("location", "https://attacker.example/"));
-            AppException error = await Assert.ThrowsAsync<AppException>(() => KeyVault.SetSecretAsync(
-                redirect.Uri.TrimEnd('/'), "test-token", "secret-name", "never-log-this", expiry, null, tags));
+            Assert.Contains($"HTTP {status}", error.Message);
+            Assert.DoesNotContain("sensitive vault body", error.Message);
             Assert.DoesNotContain("never-log-this", error.Message);
-            Assert.Equal(1, redirect.Requests.Count, "request count");
+            Assert.Equal(1, vault.AuthorizedRequests.Count, $"authorized requests for HTTP {status} (no retries)");
         }
+    }
+
+    public static async Task VaultRedirectsAreNotFollowed()
+    {
+        var vault = new FakeVault(302, null, ("Location", "https://attacker.example/secrets/secret-name"));
+
+        AppException error = await Assert.ThrowsAsync<AppException>(() => Store(vault));
+
+        Assert.DoesNotContain("never-log-this", error.Message);
+        Assert.True(vault.Requests.All(r => r.Uri.Host == "vault-name.vault.azure.net"), "no request left the vault host");
+        Assert.Equal(1, vault.AuthorizedRequests.Count, "authorized requests");
+    }
+
+    public static async Task VaultReplyWithoutAnIdOrValidJsonIsAnError()
+    {
+        AppException missing = await Assert.ThrowsAsync<AppException>(() => Store(new FakeVault(200, """{"value":"never-log-this"}""")));
+        Assert.Contains("version ID", missing.Message);
+
+        AppException invalid = await Assert.ThrowsAsync<AppException>(() => Store(new FakeVault(200, "not json")));
+        Assert.DoesNotContain("never-log-this", invalid.Message);
     }
 }

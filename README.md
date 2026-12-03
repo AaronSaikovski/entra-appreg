@@ -2,12 +2,12 @@
 
 A command-line tool for managing Microsoft Entra ID app registrations for single-page apps (SPAs). It can create a registration with its service principal, an optional API scope and an optional client secret; add a scope to an existing app; list, delete, and export registrations as Markdown.
 
-It is a C# [file-based app](https://learn.microsoft.com/dotnet/core/sdk/file-based-apps) with no NuGet dependencies and no project file. It runs straight from source with `dotnet`, publishes to a native executable, and installs as a .NET tool.
+It is a C# [file-based app](https://learn.microsoft.com/dotnet/core/sdk/file-based-apps) with no project file. Its only NuGet dependencies are [Azure.Identity](https://www.nuget.org/packages/Azure.Identity) (for the Azure CLI credential) and [Azure.Security.KeyVault.Secrets](https://www.nuget.org/packages/Azure.Security.KeyVault.Secrets), declared with `#:package`; Microsoft Graph calls are hand-written. It runs straight from source with `dotnet`, publishes to a native executable, and installs as a .NET tool.
 
 ## Getting started
 
 ```bash
-cd entra-appreg-v2              # the folder holding entra-appreg.cs, src/, tests/ and examples/
+cd entra-appreg                 # the folder holding entra-appreg.cs, src/, tests/ and examples/
 az login                        # sign in once; the tool reuses this session
 dotnet entra-appreg.cs -- --help
 dotnet entra-appreg.cs -- list  # a safe first command: read-only
@@ -18,7 +18,7 @@ The first command compiles the tool, which takes a few seconds; later runs reuse
 ## Requirements
 
 - **.NET 11 SDK.** The files target `net11.0`, and `#:include`, `#:ref` and quoted `#:property` values need .NET 11. `global.json` pins SDK `11.0.100` and rolls forward to newer 11.0.x feature bands only.
-- **Azure CLI (`az`)**, signed in with `az login`. The tool gets its Microsoft Graph and Key Vault tokens from your Azure CLI session; it never asks for credentials itself.
+- **Azure CLI (`az`)**, signed in with `az login`. The tool gets its Microsoft Graph and Key Vault tokens from your Azure CLI session through Azure.Identity's `AzureCliCredential`; it never asks for credentials itself.
 - **Entra permissions** for what you want to do. Creating registrations needs an account allowed to register applications (for example the Application Developer role, or a tenant that lets users register apps). Deleting or changing an existing app needs ownership of it or a role such as Application Administrator. `list` and `export` only read.
 - **Key Vault permissions** (only with `--keyvault-uri`): the signed-in account must be able to set secrets in the vault, for example with the Key Vault Secrets Officer role.
 
@@ -83,6 +83,8 @@ entra-appreg [command] [options]
 
 Options are always written as `--name value` (not `--name=value`). Each command accepts only its own options, and unknown or misplaced options are rejected before anything runs. Wherever an app is referenced with `--appid`, either its object ID or its client (application) ID works.
 
+The examples below use the installed command, `entra-appreg`. When running from source, write `dotnet entra-appreg.cs --` instead (for example `dotnet entra-appreg.cs -- list`), or use the published executable at `./artifacts/entra-appreg/entra-appreg`. Run `entra-appreg help <command>` for the built-in summary of any command.
+
 ### create
 
 ```bash
@@ -144,17 +146,19 @@ Adds a delegated scope while keeping the app's existing API settings and optiona
 ### list
 
 ```bash
-entra-appreg list --name Contoso --top 20
-entra-appreg list --json > apps.json
+entra-appreg list                              # first 50, sorted by name
+entra-appreg list --name Contoso --top 20      # names starting with "Contoso"
+entra-appreg list --top all                    # every registration
+entra-appreg list --json --top all > apps.json # machine-readable
 ```
 
 | Option | Description |
 | --- | --- |
-| `--name <prefix>` | Only names starting with this text. |
+| `--name <prefix>` | Only names starting with this text (case-insensitive, matched by Graph). |
 | `--top <n\|all>` | Maximum to show (default 50). |
 | `--json` | Write a JSON array of `displayName`, `appId` and `id` to stdout; tenant details and notices go to stderr. |
 
-Results are sorted by name. If more registrations exist than `--top` allows, the output says so.
+Results are sorted by name. If more registrations exist than `--top` allows, the output says so. In the JSON output, `id` is the object ID and `appId` is the client ID; either can be passed to `--appid`.
 
 ### delete
 
@@ -166,19 +170,229 @@ Shows the app's name and IDs, then deletes it only if you type exactly `yes` and
 
 ### export
 
+`export` writes a read-only Markdown snapshot of app registration settings, for documentation, audits and change reviews. It never changes anything in the tenant.
+
 ```bash
-entra-appreg export --appid <id>
-entra-appreg export --all
+entra-appreg export --appid <object-id>      # one registration, by object ID
+entra-appreg export --appid <client-id>      # the same registration, by client (application) ID
+entra-appreg export --all                    # every registration in the tenant, in one document
 ```
 
-Writes `<name>-settings.md` (or `all-registrations-settings.md` with `--all`) to the current directory and prints its path. The document covers the application's properties and its owners, federated identity credentials, extension properties, assigned policies, creator and logo metadata.
+| Option | Description |
+| --- | --- |
+| `--appid <id>` | Export one registration. Accepts the object ID or the client ID; the object ID is tried first. |
+| `--all` | Export every registration in the tenant into one document. |
+| `--params-file <file.json>` | Read `appid` or `all` from a JSON file; see [Params files](#params-files). |
+
+Exactly one of `--appid` or `--all` is required; giving both, or neither, is a usage error (exit code 2).
+
+#### Output file
+
+- The file is written to the **current directory**. To put it somewhere else, run the command from that folder (see [Exporting into a specific folder](#exporting-into-a-specific-folder)).
+- `--appid` writes `<display-name>-settings.md`; `--all` writes `all-registrations-settings.md`. Display names are reduced to letters, digits, `-` and `_` (spaces become `-`), so `Contoso Web` becomes `Contoso-Web-settings.md`.
+- Existing files are never overwritten. A second export of the same app writes `Contoso-Web-settings-1.md`, then `-2`, and so on.
+- The only thing printed to stdout is the path of the file written, so scripts can capture it.
+- The file is owner-only on macOS and Linux, and restricted to the current user and SYSTEM on Windows.
+
+#### What the document contains
+
+The document starts with an `Exported at` UTC timestamp and a short note on what is and isn't included. Then, for each registration, it has these sections, with empty sections left out:
+
+| Section | Source |
+| --- | --- |
+| Application properties | The application object, including `authenticationBehaviors` and `managerApplications`. |
+| Owners | Users and service principals that own the app. |
+| Federated identity credentials | Workload identity federation settings (issuer, subject, audiences). |
+| Extension properties | Directory extension attributes defined by the app. |
+| Assigned app management policies | Credential policies assigned to the app, with their lifetime restrictions. |
+| Assigned token issuance policies | Token issuance policies assigned to the app. |
+| Assigned token lifetime policies | Token lifetime policies assigned to the app. |
+| Created on behalf of | The creator, when Graph records one. |
+| Logo metadata | Whether a logo is set, and its URL. Image bytes are not downloaded. |
+
+Values are rendered as nested bullet lists with keys in alphabetical order. A single-app export uses `##` headings for these sections. An `--all` export puts each app under a `## Registration <n>` heading with `###` sections, and separates registrations with a `****` line. A tenant with no registrations produces a document that says so.
+
+A shortened example of a single-app export (values replaced with placeholders):
+
+```markdown
+# Application registration settings
+
+Exported at: 2027-01-15T09:30:00Z
+
+...
+
+## Application properties
+
+- **appId**: <client-id>
+- **displayName**: Contoso Web
+- **id**: <object-id>
+- **signInAudience**: AzureADMyOrg
+- **spa**:
+  - **redirectUris**:
+    - **Item 1**: https://contoso.example/auth/callback
+
+## Owners
+
+- **Item 1**:
+  - **displayName**: <owner-name>
+  - **id**: <owner-object-id>
+```
+
+#### What is left out
 
 Exports are for documentation, not for restoring an app:
 
-- Client secrets, passwords, private and public key material, certificate bytes and tokens are removed, including from JSON stored inside string values. Certificate metadata and federated identity settings are kept.
-- Empty values are left out; `false` and `0` are kept.
-- All Graph data is read before the file is created, so a failed read never leaves a partial document.
-- Service principal (enterprise application) settings, consent grants and assignments are not included.
+- Client secrets, passwords, private and public key material, certificate bytes and tokens are removed, including from JSON stored inside string values. Certificate metadata (key IDs, dates, display names) and federated identity settings are kept.
+- Empty values (nulls, blank strings, empty lists) are left out; `false` and `0` are kept.
+- Text from Graph is escaped, so names and descriptions can't inject Markdown formatting or links.
+- Service principal (enterprise application) settings, consent grants, user and group assignments, provisioning state and inherited tenant-wide policies are not included.
+- Under limited directory permissions, Graph may return only IDs and types for owners and the creator.
+
+#### Failures
+
+- If any Graph read fails, the command exits with code 1 and **no document is created**: everything is read into a private temporary file first, and the output file is created only after every read succeeds.
+- If `--appid` matches no registration, the error is `Application registration was not found by object ID or client ID` (exit code 1).
+- Requests are never retried. If Graph throttles a large `--all` export (HTTP 429), run it again later.
+- Registrations are read one after another (each one's related settings in parallel), so an `--all` export of a tenant that is being changed is not an exact point-in-time snapshot.
+
+#### Export recipes
+
+##### Export several apps, one file each
+
+Bash:
+
+```bash
+for id in <id-1> <id-2> <id-3>; do
+  entra-appreg export --appid "$id"
+done
+```
+
+PowerShell:
+
+```powershell
+'<id-1>', '<id-2>', '<id-3>' | ForEach-Object { entra-appreg export --appid $_ }
+```
+
+##### Export every app whose name starts with a prefix
+
+`export` has no name filter, but `list --json` can supply the IDs. Bash (needs [`jq`](https://jqlang.org/)):
+
+```bash
+entra-appreg list --name Contoso --top all --json \
+  | jq -r '.[].id' \
+  | while read -r id; do entra-appreg export --appid "$id"; done
+```
+
+PowerShell:
+
+```powershell
+entra-appreg list --name Contoso --top all --json |
+  ConvertFrom-Json |
+  ForEach-Object { entra-appreg export --appid $_.id }
+```
+
+##### Exporting into a specific folder
+
+```bash
+mkdir -p docs/entra
+(cd docs/entra && entra-appreg export --all)
+```
+
+```powershell
+New-Item -ItemType Directory -Force docs/entra | Out-Null
+Push-Location docs/entra; entra-appreg export --all; Pop-Location
+```
+
+##### Capture the path of the file written
+
+```bash
+path=$(entra-appreg export --appid <id>) && echo "Wrote $path"
+```
+
+```powershell
+$path = entra-appreg export --appid <id>
+if ($LASTEXITCODE -eq 0) { "Wrote $path" }
+```
+
+##### Use a params file
+
+```json
+{ "all": true }
+```
+
+```bash
+entra-appreg export --params-file export-all.json
+```
+
+##### Review changes over time
+
+Export into a fresh folder for each snapshot, then compare. Only the `Exported at` line differs when nothing has changed.
+
+```bash
+mkdir -p snapshots/2027-01-15 && (cd snapshots/2027-01-15 && entra-appreg export --appid <id>)
+# ...later...
+mkdir -p snapshots/2027-02-15 && (cd snapshots/2027-02-15 && entra-appreg export --appid <id>)
+diff snapshots/2027-01-15/Contoso-Web-settings.md snapshots/2027-02-15/Contoso-Web-settings.md
+```
+
+##### Scheduled export in CI
+
+`export` is read-only and writes nothing to stdout except the path, so it is safe in pipelines. Sign in with `az login` (for example with a service principal or federated credential that can read app registrations), then:
+
+```bash
+entra-appreg export --all || { echo "export failed; no document was written" >&2; exit 1; }
+```
+
+A large `export --all` makes one listing request per 999 registrations, plus nine reads per registration (seven of them run at the same time over one HTTP/2 connection, with compressed responses), so expect it to take a while in big tenants.
+
+## Common workflows
+
+### Create a SPA registration
+
+```bash
+entra-appreg --name "Contoso Web" \
+  --redirect-urls https://contoso.example,https://contoso.example/auth/callback
+```
+
+The IDs are printed as `AUTH_APP_ID`, `AUTH_CLIENT_ID` and `AUTH_SP_ID`, and also written to `Contoso-Web.txt`.
+
+### Create an API with a scope and a client secret stored in Key Vault
+
+```bash
+entra-appreg --name "Contoso API" \
+  --scope-name access_as_user --scope-consent users \
+  --create-secret --secret-expiry 365 \
+  --keyvault-uri https://<vault-name>.vault.azure.net \
+  --keyvault-secret-name contoso-api-client-secret
+```
+
+The report then shows the Key Vault secret version ID rather than the secret. Leave out the two `--keyvault-*` options to get the secret in the report file instead, and delete that file once the secret is stored safely.
+
+### Create from a params file
+
+```bash
+entra-appreg --params-file examples/spa.params.json
+entra-appreg --params-file examples/api.params.json --name "Contoso API (test)"   # the command line wins
+```
+
+### Find an app's IDs
+
+```bash
+entra-appreg list --name "Contoso Web"
+```
+
+### Add a scope to an existing app
+
+```bash
+entra-appreg expose-api --appid <id> --scope-name read --scope-consent admins
+```
+
+### Document, then delete
+
+```bash
+entra-appreg export --appid <id>    # keep a record of the settings first
+entra-appreg delete --appid <id>    # type "yes" to confirm
+```
 
 ## Params files
 
@@ -217,26 +431,38 @@ Any command accepts `--params-file <file.json>`. The file holds one JSON object 
 
 ## Security behaviour
 
-- Requests to Microsoft Graph and Key Vault never follow redirects and are never retried, with a 10-second timeout.
+- Requests to Microsoft Graph never follow redirects and are never retried. Each one has a 10-second deadline that covers the whole response, body included. Responses may be compressed (gzip, deflate, Brotli) and HTTP/2 is used when the server supports it.
+- Key Vault is reached through the Azure SDK (`SecretClient`), configured with retries off, a 10-second network timeout, and SDK logging and telemetry off. Azure.Core does not follow redirects. Key Vault's sign-in handshake sends one unauthenticated probe before the authenticated write; that is part of the protocol, not a retry.
+- Tokens come from `AzureCliCredential`, which runs `az account get-access-token` from a fixed system folder (never the current folder) with a 10-second timeout. The Key Vault token is fetched before anything is created, so a sign-in problem changes nothing in Entra.
 - When reading results across several pages, the tool only follows next-page links that point back to Microsoft Graph's `/v1.0/` endpoint.
 - Error messages include the HTTP status but never the response body, and never a secret value.
 - Report files are never overwritten: if the name is taken, a numbered name such as `Contoso-Web-1.txt` is used. Files are owner-only on Unix and restricted to the current user and SYSTEM on Windows. File names are reduced to letters, digits, `-` and `_`, and Windows device names are avoided.
 - Text from Graph is escaped in exports so it can't inject Markdown formatting or links.
+
+## Known limitations
+
+- **Public Azure cloud only.** Graph calls go to `https://graph.microsoft.com/v1.0/`, and `--keyvault-uri` must be `https://<vault-name>.vault.azure.net`. Sovereign clouds (Azure Government, Azure China) and custom vault DNS names are not supported.
+- **Azure CLI sign-in only.** Tokens come from your `az login` session. Managed identity, workload identity and environment-variable credentials are not used, so CI runs need `az login` first.
+- **No retries.** If Graph or Key Vault throttles a request (HTTP 429) or has a transient error, the command fails and must be run again. This is deliberate, so a request is never sent twice.
+- **Not a point-in-time snapshot.** `export --all` reads registrations one after another, so changes made during a long export may be partly reflected.
+- **Exports are not restore files.** Secrets, key material and enterprise-application settings are left out by design.
+- **Verified on macOS.** The Windows-specific behaviour (report access lists, the self-deleting staging file, CRLF output) is implemented and has tests, but those tests only run on Windows. Behaviour against a live tenant and HTTP/2 against the real Graph endpoint have not been checked by the automated tests.
 
 ## Development
 
 ### Project layout
 
 ```text
-entra-appreg.cs              The tool: build settings, entry point, and #:include of src/
+entra-appreg.cs              The tool: build settings, #:package and #:include directives, and the one-line entry point
 src/
   EntraAppReg.Core.cs        The same src/ files built as a library, for the tests
+  Program.cs                 Entry point: runs the command and maps errors to exit codes
   Cli.cs                     Argument parsing, params files and help text
   Workflows.cs               The create, expose-api, list, delete and export commands
   WorkflowModels.cs          Scope settings, secret lifetimes and report records
   GraphClient.cs             Microsoft Graph client (no redirects, no retries, safe paging)
-  KeyVault.cs                Key Vault secret storage and vault URI checks
-  AzureCli.cs                Access tokens from the Azure CLI sign-in
+  KeyVault.cs                Key Vault secret storage (Azure SDK) and vault URI checks
+  AzureCli.cs                Tokens from the Azure CLI sign-in (Azure.Identity AzureCliCredential)
   Redaction.cs               Credential scrubbing for exports
   MarkdownExport.cs          Markdown rendering for exports
   Reports.cs                 Exclusive, owner-only report files
@@ -247,11 +473,12 @@ src/
   BuildInfo.cs               Version string for --version
 tests/
   entra-appreg.tests.cs      Test runner; references src/EntraAppReg.Core.cs with #:ref
-  TestKit.cs                 Assertions, local mock HTTP server, temporary folders
+  TestKit.cs                 Assertions, local mock HTTP server, fake Key Vault transport and credentials, temporary folders
   CliTests.cs                Argument parsing and params files
   GraphTests.cs              Graph client, credential scrubbing and Markdown export
   FileAndVaultTests.cs       Report files and Key Vault
   WorkflowTests.cs           The commands end to end against the mock server
+  EntryAndAuthTests.cs       Exit codes, and Azure CLI sign-in against a fake az
 examples/
   api.params.json            Sample: an API with a scope and a client secret
   spa.params.json            Sample: a SPA with redirect URIs (also used by the tests)
@@ -262,7 +489,7 @@ CHANGELOG.md                 Release history and differences from the Rust versi
 
 `entra-appreg.cs` must stay in the project root, next to `src/`, because its `#:include` paths are relative to it. The same goes for `tests/entra-appreg.tests.cs`, which refers to `../src/` and `../examples/`.
 
-The tool compiles the `src/` files directly with `#:include`. `src/EntraAppReg.Core.cs` compiles the same files into a library that the tests reference with `#:ref`, so the tool and the tests share one copy of the code. The library's types are `internal`; it grants the test assembly access with `InternalsVisibleTo`.
+The tool compiles the `src/` files directly with `#:include`. `src/EntraAppReg.Core.cs` compiles the same files into a library that the tests reference with `#:ref`, so the tool and the tests share one copy of the code. The library's types are `internal`; it grants the test assembly access with `InternalsVisibleTo`. Both files list the same `#:package` lines; keep the versions identical when updating them.
 
 ### Adding a source file
 
@@ -281,7 +508,16 @@ dotnet tests/entra-appreg.tests.cs            # run everything
 dotnet tests/entra-appreg.tests.cs -- Graph   # only tests whose name contains "Graph"
 ```
 
-The tests are ported from the Rust version and need no Azure sign-in. Tests that make HTTP calls run against a small local mock server, so they check the real request behaviour: one request per call, redirects not followed, foreign next-page links refused, and no response bodies or secrets in error messages. The runner prints each result and exits with 1 if any test fails, so it can gate CI.
+The tests need no Azure sign-in and no network:
+
+- Graph calls run against a small local mock server, so they check the real request behaviour: one request per call, redirects not followed, foreign next-page links refused, a deadline that covers slow response bodies, and no response bodies or secrets in error messages.
+- Key Vault calls go through the real Azure SDK with an in-process fake transport that answers like Key Vault (including its sign-in challenge). The tests check the stored value, tags and dates, that errors are not retried, and that redirects are not followed.
+- Sign-in tests put a fake `az` script on `PATH` (macOS and Linux only).
+- Windows-only checks (report access lists) run only on Windows.
+
+Not covered by the automated tests: Windows runs, HTTP/2 against the real Graph endpoint, the 10-second `az` timeout, and any live tenant or vault.
+
+The runner prints each result and exits with 1 if any test fails, so it can gate CI.
 
 ### Formatting
 

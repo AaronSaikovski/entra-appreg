@@ -73,6 +73,115 @@ static class GraphTests
         Assert.Equal(1, server.Requests.Count, "foreign next link is rejected before another request");
     }
 
+    public static async Task RequestsAskForCompressedResponses()
+    {
+        using var server = new MockServer();
+        server.On("GET", "/v1.0/applications/object", 200, """{"id":"object"}""");
+        using GraphClient graph = TestHelpers.Graph(server);
+
+        await graph.GetObjectAsync("applications/object");
+
+        string encodings = server.Requests[0].Headers["Accept-Encoding"];
+        Assert.Contains("gzip", encodings);
+        Assert.Contains("br", encodings);
+    }
+
+    public static async Task InvalidJsonIsATransportErrorWithoutTheBody()
+    {
+        using var server = new MockServer();
+        server.On("GET", "/v1.0/applications/object", 200, "not json: secret-body-text");
+        using GraphClient graph = TestHelpers.Graph(server);
+
+        AppException error = await Assert.ThrowsAsync<AppException>(() => graph.GetObjectAsync("applications/object"));
+
+        Assert.Contains("invalid JSON", error.Message);
+        Assert.DoesNotContain("secret-body-text", error.Message);
+    }
+
+    public static async Task PagedItemsAreDetachedAndReusable()
+    {
+        using var server = new MockServer();
+        server.On("GET", "/v1.0/applications", 200, """{"value":[{"id":"first"},{"id":"second"}]}""");
+        using GraphClient graph = TestHelpers.Graph(server);
+
+        PageResult result = await graph.GetPagesAsync("applications");
+
+        // Throws "node already has a parent" if the items were left attached to the page.
+        var reused = new JsonArray(result.Items.ToArray());
+        Assert.Equal("second", JsonUtil.Str(reused[1], "id"));
+    }
+
+    public static async Task DeadlineCoversASlowResponseBody()
+    {
+        using var server = new MockServer();
+        server.OnSlowBody("GET", "/v1.0/applications/object", """{"id":"object"}""", TimeSpan.FromSeconds(5));
+        using var graph = new GraphClient("test-token", server.GraphBase, timeout: TimeSpan.FromMilliseconds(300));
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        AppException error = await Assert.ThrowsAsync<AppException>(() => graph.GetObjectAsync("applications/object"));
+
+        Assert.Contains("request failed", error.Message);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), $"gave up after {clock.Elapsed.TotalSeconds:0.0}s, not after the body arrived");
+    }
+
+    public static async Task TenantMustBeExactlyOneOrganization()
+    {
+        foreach (string body in (string[])["""{"value":[]}""", """{"value":[{"id":"a"},{"id":"b"}]}"""])
+        {
+            using var server = new MockServer();
+            server.On("GET", "/v1.0/organization", 200, body);
+            using GraphClient graph = TestHelpers.Graph(server);
+
+            AppException error = await Assert.ThrowsAsync<AppException>(() => graph.GetTenantAsync());
+            Assert.Contains("exactly one", error.Message);
+        }
+    }
+
+    public static async Task RepeatedNextLinkStops()
+    {
+        using var server = new MockServer();
+        server.On("GET", "/v1.0/applications", 200,
+            $$"""{"value":[{"id":"a"}],"@odata.nextLink":"{{server.GraphBase}}applications"}""");
+        using GraphClient graph = TestHelpers.Graph(server);
+
+        AppException error = await Assert.ThrowsAsync<AppException>(() => graph.GetPagesAsync("applications"));
+
+        Assert.Contains("repeated", error.Message);
+        Assert.Equal(1, server.Requests.Count, "request count");
+    }
+
+    public static async Task NotFoundIsNullOnlyWhereAllowed()
+    {
+        using var server = new MockServer();
+        using GraphClient graph = TestHelpers.Graph(server);
+
+        Assert.True(await graph.GetOptionalObjectAsync("applications/missing") is null, "optional lookup returns null on 404");
+        AppException error = await Assert.ThrowsAsync<AppException>(() => graph.GetObjectAsync("applications/missing"));
+        Assert.Contains("HTTP 404", error.Message);
+    }
+
+    public static async Task ApplicationLookupFallsBackToClientId()
+    {
+        using var server = new MockServer();
+        server.On("GET", "/v1.0/applications(appId='client-id')", 200, """{"id":"object","appId":"client-id"}""");
+        using GraphClient graph = TestHelpers.Graph(server);
+
+        JsonObject? application = await graph.GetApplicationAsync("client-id");
+
+        Assert.Equal("object", JsonUtil.Str(application, "id"));
+        Assert.SequenceEqual(["/v1.0/applications/client-id", "/v1.0/applications(appId='client-id')"], server.Requests.Select(r => r.Path));
+    }
+
+    public static void ScrubbingNormalizesKeyVariantsAndEmbeddedJson()
+    {
+        JsonNode variants = JsonNode.Parse("""
+            {"client_secret":"a","Client-Secret":"b","PRIVATEKEY":"c","keep":"d",
+             "embedded":"  {\"secretText\":\"e\",\"name\":\"f\"}  ","@odata.type":"#t","@odata.etag":"g"}
+            """)!;
+        Redaction.ScrubCredentials(variants);
+        Assert.Equal("""{"keep":"d","embedded":"{\u0022name\u0022:\u0022f\u0022}","@odata.type":"#t"}""", variants.ToJsonString());
+    }
+
     public static void RecursiveScrubbingRemovesCredentialsAndPreservesPolicyLimits()
     {
         JsonNode application = JsonNode.Parse("""
@@ -114,15 +223,23 @@ static class ExportTests
     {
         Assert.Equal(0, TextUtil.AsciiFoldCompare("aZ", "AZ"));
         Assert.True(TextUtil.AsciiFoldCompare("ı", "I") > 0, "dotless i sorts after I");
+        Assert.True(TextUtil.AsciiFoldCompare("ab", "ABC") < 0, "a prefix sorts first");
+        Assert.True(TextUtil.AsciiFoldCompare("é", "z") > 0, "non-ASCII sorts after ASCII, like UTF-8 bytes");
+        Assert.True(TextUtil.AsciiFoldCompare("\U0001F600", "\uFFFD") > 0, "supplementary characters sort by code point");
+        Assert.Equal(0, TextUtil.AsciiFoldCompare(null, ""));
     }
 
-    public static void ExportPrunesEmptyValuesButKeepsFalseAndZero()
+    public static void ExportSkipsEmptyValuesButKeepsFalseAndZero()
     {
         JsonNode raw = JsonNode.Parse(
-            """{"null":null,"blank":"  ","empty":[],"emptyObject":{},"disabled":false,"count":0,"large":9007199254740993123456789}""")!;
-        JsonNode cleaned = MarkdownExport.Prune(raw) ?? throw new AssertionException("remaining data is populated");
-        // Unlike serde_json's sorted map, JsonObject keeps the original key order.
-        Assert.Equal("""{"disabled":false,"count":0,"large":9007199254740993123456789}""", cleaned.ToJsonString());
+            """{"null":null,"blank":"  ","empty":[],"emptyObject":{"inner":[null," "]},"items":[null,"",3],"disabled":false,"count":0,"large":9007199254740993123456789}""")!;
+        var markdown = new StringBuilder();
+        MarkdownExport.RenderValue(markdown, raw, 0);
+        Assert.Equal(
+            "\n- **count**: 0\n- **disabled**: false\n- **items**: \n  - **Item 1**: 3\n- **large**: 9007199254740993123456789\n",
+            markdown.ToString());
+        Assert.True(MarkdownExport.IsEmpty(JsonNode.Parse("""{"a":[{"b":null}],"c":"  "}""")), "nested empties are empty");
+        Assert.False(MarkdownExport.IsEmpty(JsonValue.Create(false)), "false is a value");
     }
 
     public static void ExportRendersNestedSortedMarkdownAndEscapesText()
@@ -133,5 +250,19 @@ static class ExportTests
         Assert.Equal(
             "\n- **a**: \n  - **items**: \n    - **Item 1**: false\n    - **Item 2**: &lt;tag&gt;<br>next\n- **z**: x\n",
             markdown.ToString());
+
+        markdown.Clear();
+        MarkdownExport.RenderValue(markdown, JsonValue.Create("[link](x) *b* _i_ `c` #h |t| ~s~ \\ & \"q\" 'a'")!, 0);
+        Assert.Equal(
+            "&#91;link&#93;(x) &#42;b&#42; &#95;i&#95; &#96;c&#96; &#35;h &#124;t&#124; &#126;s&#126; &#92; &amp; &#34;q&#34; &#39;a&#39;\n",
+            markdown.ToString());
+        Assert.Equal("plain\n", Render("plain"));
+
+        static string Render(string text)
+        {
+            var output = new StringBuilder();
+            MarkdownExport.RenderValue(output, JsonValue.Create(text)!, 0);
+            return output.ToString();
+        }
     }
 }

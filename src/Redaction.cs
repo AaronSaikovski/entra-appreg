@@ -11,6 +11,8 @@ static class Redaction
         "password", "passwords", "privatekey", "publickey", "keymaterial", "certificate",
         "certificatedata", "pem", "pfx", "refreshtoken", "authorization",
     };
+    private static readonly HashSet<string>.AlternateLookup<ReadOnlySpan<char>> SensitiveLookup =
+        SensitiveKeys.GetAlternateLookup<ReadOnlySpan<char>>();
 
     /// <summary>
     /// Recursively removes credential properties (compared case-insensitively, ignoring '_' and '-'),
@@ -24,12 +26,8 @@ static class Redaction
             case JsonObject obj:
                 foreach (string key in obj.Select(property => property.Key).ToList())
                 {
-                    string normalized = NormalizeKey(key);
                     JsonNode? child = obj[key];
-                    bool remove = SensitiveKeys.Contains(normalized)
-                        || (normalized is "accesstoken" or "idtoken" && IsString(child))
-                        || (key.StartsWith("@odata.", StringComparison.Ordinal) && key != "@odata.type")
-                        || (normalized == "key" && !obj.ContainsKey("value"));
+                    bool remove = IsSensitive(key, child, obj);
                     if (remove)
                     {
                         obj.Remove(key);
@@ -95,18 +93,27 @@ static class Redaction
 
     private static bool IsString(JsonNode? node) => node is JsonValue value && value.GetValueKind() == JsonValueKind.String;
 
-    private static string NormalizeKey(string key)
+    /// <summary>Classifies a key without allocating: normalizes into a stack buffer and looks it up by span.</summary>
+    private static bool IsSensitive(string key, JsonNode? child, JsonObject parent)
     {
-        var output = new StringBuilder(key.Length);
+        if (key.StartsWith("@odata.", StringComparison.Ordinal))
+        {
+            return key != "@odata.type";
+        }
+        Span<char> buffer = key.Length <= 128 ? stackalloc char[key.Length] : new char[key.Length];
+        int length = 0;
         foreach (char c in key)
         {
             if (c is '_' or '-')
             {
                 continue;
             }
-            output.Append(c is >= 'A' and <= 'Z' ? (char)(c + 32) : c);
+            buffer[length++] = c is >= 'A' and <= 'Z' ? (char)(c + 32) : c;
         }
-        return output.ToString();
+        ReadOnlySpan<char> normalized = buffer[..length];
+        return SensitiveLookup.Contains(normalized)
+            || (normalized is "accesstoken" or "idtoken" && IsString(child))
+            || (normalized is "key" && !parent.ContainsKey("value"));
     }
 
     private static bool TryScrubEmbeddedJson(JsonNode? node, out string? result)
@@ -116,15 +123,16 @@ static class Redaction
         {
             return false;
         }
-        string trimmed = value.GetValue<string>().Trim();
-        if (!trimmed.StartsWith('{') && !trimmed.StartsWith('['))
+        string text = value.GetValue<string>();
+        ReadOnlySpan<char> trimmed = text.AsSpan().Trim();
+        if (trimmed.Length == 0 || (trimmed[0] != '{' && trimmed[0] != '['))
         {
             return false;
         }
         JsonNode? nested;
         try
         {
-            nested = JsonNode.Parse(trimmed);
+            nested = JsonNode.Parse(text);
         }
         catch (JsonException)
         {

@@ -70,4 +70,47 @@ static class CliTests
         CliException error = Assert.Throws<CliException>(() => Cli.Parse(["--params-file", path]));
         Assert.Contains("\"alpha\"", error.Message);
     }
+
+    public static void ParamsFileLimitsAndFormat()
+    {
+        using var directory = new TempDirectory();
+
+        string large = directory.Write("large.json", "{\"name\":\"" + new string('x', 1 << 20) + "\"}");
+        Assert.Contains("larger than", Assert.Throws<CliException>(() => Cli.Parse(["list", "--params-file", large])).Message);
+
+        string bom = Path.Combine(directory.Path, "bom.json");
+        File.WriteAllBytes(bom, [0xEF, 0xBB, 0xBF, .. System.Text.Encoding.UTF8.GetBytes("""{"name":"from-bom"}""")]);
+        Assert.Equal("from-bom", TestHelpers.Run("list", "--params-file", bom)["name"]);
+
+        string invalid = directory.Write("invalid.json", "{not json");
+        Assert.Contains("not valid JSON", Assert.Throws<CliException>(() => Cli.Parse(["list", "--params-file", invalid])).Message);
+
+        string array = directory.Write("array.json", "[]");
+        Assert.Contains("JSON object", Assert.Throws<CliException>(() => Cli.Parse(["list", "--params-file", array])).Message);
+
+        Assert.Contains("Could not read", Assert.Throws<CliException>(() =>
+            Cli.Parse(["list", "--params-file", Path.Combine(directory.Path, "missing.json")])).Message);
+        Assert.Contains("blank", Assert.Throws<CliException>(() => Cli.Parse(["list", "--params-file", " "])).Message);
+    }
+
+    public static void ParamsValueTypesAreChecked()
+    {
+        using var directory = new TempDirectory();
+        foreach (string json in (string[])["""{"name":5}""", """{"json":"yes"}""", """{"top":1.5}""", """{"redirect-urls":[1]}"""])
+        {
+            string path = directory.Write($"types-{Guid.NewGuid():N}.json", json);
+            Assert.Throws<CliException>(() => Cli.Parse(["list", "--params-file", path]));
+        }
+
+        string typed = directory.Write("typed.json", """{"top":7,"json":true}""");
+        Options options = TestHelpers.Run("list", "--params-file", typed);
+        Assert.Equal(7, options.ListLimit);
+        Assert.True(options.Json, "json flag from file");
+    }
+
+    public static void TopAllMeansUnlimited()
+    {
+        Assert.True(TestHelpers.Run("list", "--top", "all").ListLimit >= 1_000_000, "--top all lifts the limit");
+        Assert.Equal(50, TestHelpers.Run("list").ListLimit);
+    }
 }

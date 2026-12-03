@@ -6,6 +6,8 @@
 #:property PublishAot=false
 #:property IsAotCompatible=true
 #:property PackAsTool=false
+#:package Azure.Identity@1.21.0
+#:package Azure.Security.KeyVault.Secrets@4.12.0
 #:include Errors.cs
 #:include BuildInfo.cs
 #:include Cli.cs
@@ -20,6 +22,7 @@
 #:include Reports.cs
 #:include WorkflowModels.cs
 #:include Workflows.cs
+#:include Program.cs
 
 // Library build of the shared source files in this folder.
 //
