@@ -56,6 +56,23 @@ static class GraphTests
         Assert.Equal(1, server.Requests.Count, "request count");
     }
 
+    public static async Task StreamedItemsRejectForeignNextLinks()
+    {
+        using var server = new MockServer();
+        server.On("GET", "/v1.0/applications", 200,
+            """{"value":[{"id":"first"}],"@odata.nextLink":"https://attacker.example/v1.0/applications"}""");
+        using GraphClient graph = TestHelpers.Graph(server);
+
+        await Assert.ThrowsAsync<AppException>(async () =>
+        {
+            await foreach (JsonNode? _ in graph.GetItemsAsync("applications"))
+            {
+            }
+        });
+
+        Assert.Equal(1, server.Requests.Count, "foreign next link is rejected before another request");
+    }
+
     public static void RecursiveScrubbingRemovesCredentialsAndPreservesPolicyLimits()
     {
         JsonNode application = JsonNode.Parse("""

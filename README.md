@@ -17,7 +17,7 @@ The first command compiles the tool, which takes a few seconds; later runs reuse
 
 ## Requirements
 
-- **.NET 11 SDK.** The files target `net11.0`, and `#:include`, `#:ref` and quoted `#:property` values need .NET 11.
+- **.NET 11 SDK.** The files target `net11.0`, and `#:include`, `#:ref` and quoted `#:property` values need .NET 11. `global.json` pins SDK `11.0.100` and rolls forward to newer 11.0.x feature bands only.
 - **Azure CLI (`az`)**, signed in with `az login`. The tool gets its Microsoft Graph and Key Vault tokens from your Azure CLI session; it never asks for credentials itself.
 - **Entra permissions** for what you want to do. Creating registrations needs an account allowed to register applications (for example the Application Developer role, or a tenant that lets users register apps). Deleting or changing an existing app needs ownership of it or a role such as Application Administrator. `list` and `export` only read.
 - **Key Vault permissions** (only with `--keyvault-uri`): the signed-in account must be able to set secrets in the vault, for example with the Key Vault Secrets Officer role.
@@ -60,7 +60,7 @@ The package ID and command name are both `entra-appreg`. To update an installed 
 
 ### Setting the version
 
-The version shown by `--version` comes from the `ENTRA_APPREG_VERSION` environment variable at build time (default `0.1.0`). When you build inside a git repository, the SDK adds the commit hash.
+The version shown by `--version` comes from the `ENTRA_APPREG_VERSION` environment variable at build time (default `0.2.0`). When you build inside a git repository, the SDK adds the commit hash.
 
 ```bash
 ENTRA_APPREG_VERSION=1.2.0 dotnet publish entra-appreg.cs
@@ -118,10 +118,10 @@ The tool prints `AUTH_APP_ID`, `AUTH_CLIENT_ID` and `AUTH_SP_ID` as it goes, so 
 
 #### Client secrets and the report
 
-- **Without Key Vault**, the report contains the plaintext secret. The file is created owner-only on macOS and Linux; delete it once the secret is stored somewhere safe.
+- **Without Key Vault**, the report contains the plaintext secret. Report files are owner-only on Unix and restricted to the current user and SYSTEM on Windows; delete the file once the secret is stored safely.
 - **With Key Vault**, the report shows the Key Vault secret version ID instead of the value. The vault secret's expiry and start date match the Entra secret, and it is tagged with the app's client ID and the secret's key ID.
-- **If storing in Key Vault fails**, the secret has already been created in Entra and Graph never shows it again, so the plaintext value is written to the report and the command exits with an error.
-- **If the report can't be written**, its contents are printed to the terminal instead so nothing is lost.
+- **If storing in Key Vault fails**, the secret has already been created in Entra and Graph never shows it again. A private recovery report is saved and the command exits with an error; when stdout is interactive, the report may be printed there instead.
+- **If the report can't be written**, an interactive stdout receives the report contents. When stdout is redirected, the report is saved under the user's local application data directory and its path is printed to stderr, never the secret to redirected output.
 
 ### expose-api
 
@@ -220,7 +220,7 @@ Any command accepts `--params-file <file.json>`. The file holds one JSON object 
 - Requests to Microsoft Graph and Key Vault never follow redirects and are never retried, with a 10-second timeout.
 - When reading results across several pages, the tool only follows next-page links that point back to Microsoft Graph's `/v1.0/` endpoint.
 - Error messages include the HTTP status but never the response body, and never a secret value.
-- Report files are never overwritten: if the name is taken, a numbered name such as `Contoso-Web-1.txt` is used. File names are reduced to letters, digits, `-` and `_`, and Windows device names are avoided.
+- Report files are never overwritten: if the name is taken, a numbered name such as `Contoso-Web-1.txt` is used. Files are owner-only on Unix and restricted to the current user and SYSTEM on Windows. File names are reduced to letters, digits, `-` and `_`, and Windows device names are avoided.
 - Text from Graph is escaped in exports so it can't inject Markdown formatting or links.
 
 ## Development

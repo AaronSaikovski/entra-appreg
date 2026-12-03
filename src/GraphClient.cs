@@ -165,6 +165,33 @@ sealed class GraphClient : IDisposable
         return new PageResult(items, HasMore: false);
     }
 
+    /// <summary>Streams collection items without retaining or cloning all pages.</summary>
+    public async IAsyncEnumerable<JsonNode?> GetItemsAsync(string query)
+    {
+        Uri? next = Resolve(query);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        while (next is not null)
+        {
+            Uri url = next;
+            next = null;
+            if (!seen.Add(url.AbsoluteUri))
+            {
+                throw new AppException("Graph returned a repeated next-page link; stopping.");
+            }
+            JsonObject page = ParseObject((await SendAsync(HttpMethod.Get, url, null))!, HttpMethod.Get, url);
+            if (page["value"] is not JsonArray values)
+            {
+                throw new AppException("Graph application collection is missing a 'value' array.");
+            }
+            foreach (JsonNode? item in values)
+            {
+                yield return item;
+            }
+            string? nextLink = JsonUtil.Str(page, "@odata.nextLink");
+            next = nextLink is null ? null : ValidateNextLink(nextLink);
+        }
+    }
+
     /// <summary>Accepts a next link only on the same origin and under the base path.</summary>
     /// <exception cref="AppException">If the link points anywhere else.</exception>
     public Uri ValidateNextLink(string raw)
@@ -211,14 +238,20 @@ sealed class GraphClient : IDisposable
             application[field] = value;
         }
 
+        string[] names = ["owners", "federatedIdentityCredentials", "extensionProperties",
+            "appManagementPolicies", "tokenIssuancePolicies", "tokenLifetimePolicies"];
+        Task<PageResult>[] relationshipTasks = names
+            .Select(name => GetPagesAsync($"{objectPath}/{name}"))
+            .ToArray();
+        Task<JsonObject?> creatorTask = GetOptionalObjectAsync($"{objectPath}/createdOnBehalfOf");
+        PageResult[] pages = await Task.WhenAll(relationshipTasks);
+        JsonObject? creator = await creatorTask;
         var relationships = new JsonObject();
-        foreach (string name in (string[])["owners", "federatedIdentityCredentials", "extensionProperties",
-                     "appManagementPolicies", "tokenIssuancePolicies", "tokenLifetimePolicies"])
+        for (int i = 0; i < names.Length; i++)
         {
-            PageResult pages = await GetPagesAsync($"{objectPath}/{name}");
-            relationships[name] = new JsonArray(pages.Items.ToArray());
+            relationships[names[i]] = new JsonArray(pages[i].Items.ToArray());
         }
-        relationships["createdOnBehalfOf"] = await GetOptionalObjectAsync($"{objectPath}/createdOnBehalfOf");
+        relationships["createdOnBehalfOf"] = creator;
         string logoUrl = JsonUtil.Str(application["info"], "logoUrl") ?? "";
         relationships["logo"] = new JsonObject { ["present"] = logoUrl.Length > 0, ["url"] = logoUrl };
 

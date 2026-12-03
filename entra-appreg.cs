@@ -1,7 +1,7 @@
 #!/usr/bin/env -S dotnet --
 #:property TargetFramework=net11.0
 #:property AssemblyName=entra-appreg
-#:property Version=$([MSBuild]::ValueOrDefault('$(ENTRA_APPREG_VERSION)','0.1.0'))
+#:property Version=$([MSBuild]::ValueOrDefault('$(ENTRA_APPREG_VERSION)','0.2.0'))
 #:property ImplicitUsings=enable
 #:property Nullable=enable
 #:property InvariantGlobalization=true
@@ -28,7 +28,7 @@
 // A C# file-based app port of the Rust entra-appreg tool. It has no NuGet dependencies,
 // so `dotnet publish entra-appreg.cs` produces a native AOT executable. The rest of the
 // code lives in src/ and is compiled in through the #:include directives above
-// (requires .NET 11, or .NET SDK 10.0.300 or later).
+// (requires the .NET 11 SDK; global.json pins 11.0.x).
 //
 // Security properties carried over from the Rust version:
 //   * Graph and Key Vault requests never follow redirects and are never retried.
@@ -121,7 +121,8 @@ static class EntraAppReg
                 await Workflows.DeleteAsync(options, graph, Console.In, stderr);
                 break;
             case Command.Create:
-                await Workflows.CreateAsync(options, graph, stdout, stderr, Environment.CurrentDirectory);
+                await Workflows.CreateAsync(options, graph, stdout, stderr, Environment.CurrentDirectory,
+                    stdoutIsRedirected: Console.IsOutputRedirected);
                 break;
             default:
                 throw new AppException("No command workflow was selected.");

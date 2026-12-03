@@ -1,3 +1,5 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json.Nodes;
 
 /// <summary>Ported from report.rs.</summary>
@@ -10,7 +12,7 @@ static class ReportTests
         Assert.Equal("app-registration", Reports.FileStem("..."));
     }
 
-    public static void SettingsAreExclusiveAndOwnerOnlyOnUnix()
+    public static void SettingsAreExclusiveAndPrivateOnEveryPlatform()
     {
         using var directory = new TempDirectory();
         string first = Reports.WriteSettings(directory.Path, "all-registrations", "safe");
@@ -22,6 +24,21 @@ static class ReportTests
         if (!OperatingSystem.IsWindows())
         {
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(second), "file mode");
+        }
+        else
+        {
+            FileSecurity security = new FileInfo(second).GetAccessControl();
+            SecurityIdentifier user = WindowsIdentity.GetCurrent().User!;
+            var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            Assert.True(security.AreAccessRulesProtected, "report ACL does not inherit other users");
+            Assert.Equal<IdentityReference?>(user, security.GetOwner(typeof(SecurityIdentifier)), "owner is the current user");
+            var grantees = new List<IdentityReference>();
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(includeExplicit: true, includeInherited: true, targetType: typeof(SecurityIdentifier)))
+            {
+                grantees.Add(rule.IdentityReference);
+            }
+            Assert.Equal(2, grantees.Count, "ACL entries");
+            Assert.True(grantees.Contains(user) && grantees.Contains(system), "only the current user and SYSTEM are granted");
         }
     }
 }

@@ -231,8 +231,8 @@ sealed class MockServer : IDisposable
         foreach (string pair in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             int equals = pair.IndexOf('=');
-            string key = Uri.UnescapeDataString(equals < 0 ? pair : pair[..equals]);
-            string value = equals < 0 ? "" : Uri.UnescapeDataString(pair[(equals + 1)..]);
+            string key = System.Uri.UnescapeDataString(equals < 0 ? pair : pair[..equals]);
+            string value = equals < 0 ? "" : System.Uri.UnescapeDataString(pair[(equals + 1)..]);
             values[key] = value;
         }
         return values;

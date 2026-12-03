@@ -5,7 +5,7 @@ static class BuildInfo
 {
     /// <summary>
     /// Returns "version (commit hash)". The version comes from ENTRA_APPREG_VERSION at build
-    /// time (default 0.1.0); the SDK appends the git commit when built inside a repository.
+    /// time (default 0.2.0); the SDK appends the git commit when built inside a repository.
     /// </summary>
     public static string FullVersion()
     {

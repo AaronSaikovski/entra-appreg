@@ -47,14 +47,48 @@ static class WorkflowTests
         server.On("GET", "/v1.0/applications/object/owners", 500, "sensitive Graph body");
         using GraphClient graph = TestHelpers.Graph(server);
         using var directory = new TempDirectory();
+        using var staging = new TempDirectory();
         var stdout = new StringWriter();
 
         AppException error = await Assert.ThrowsAsync<AppException>(() =>
-            Workflows.ExportAsync(TestHelpers.Run("export", "--appid", "object"), graph, directory.Path, stdout));
+            Workflows.ExportAsync(TestHelpers.Run("export", "--appid", "object"), graph, directory.Path, stdout, staging.Path));
 
         Assert.DoesNotContain("sensitive Graph body", error.Message);
         Assert.Equal("", stdout.ToString(), "stdout");
         Assert.Equal(0, directory.FileCount, "files written");
+        Assert.Equal(0, staging.FileCount, "staging files left behind");
+    }
+
+    public static async Task ExportAllStreamsPagesAndKeepsRegistrationOrder()
+    {
+        using var server = new MockServer();
+        server.On("GET", "/v1.0/applications", 200,
+            $$"""{"value":[{"id":"first"}],"@odata.nextLink":"{{server.GraphBase}}applications/page2?$skiptoken=page2"}""");
+        server.On("GET", "/v1.0/applications/page2", 200, """{"value":[{"id":"second"}]}""");
+        foreach ((string id, string name) in (ValueTuple<string, string>[])[("first", "First"), ("second", "Second")])
+        {
+            server.On("GET", $"/v1.0/applications/{id}", 200,
+                $$"""{"id":"{{id}}","appId":"client-{{id}}","displayName":"{{name}}","authenticationBehaviors":{},"managerApplications":[]}""");
+            foreach (string relation in (string[])["owners", "federatedIdentityCredentials", "extensionProperties",
+                         "appManagementPolicies", "tokenIssuancePolicies", "tokenLifetimePolicies"])
+            {
+                server.On("GET", $"/v1.0/applications/{id}/{relation}", 200, """{"value":[]}""");
+            }
+            server.On("GET", $"/v1.0/applications/{id}/createdOnBehalfOf", 404);
+        }
+        using GraphClient graph = TestHelpers.Graph(server);
+        using var directory = new TempDirectory();
+        using var staging = new TempDirectory();
+        var stdout = new StringWriter();
+
+        await Workflows.ExportAsync(TestHelpers.Run("export", "--all"), graph, directory.Path, stdout, staging.Path);
+
+        Assert.Equal(0, staging.FileCount, "staging files left behind");
+
+        string markdown = File.ReadAllText(Path.Combine(directory.Path, "all-registrations-settings.md"));
+        Assert.True(markdown.IndexOf("Registration 1", StringComparison.Ordinal) < markdown.IndexOf("Registration 2", StringComparison.Ordinal));
+        Assert.Contains("****", markdown);
+        Assert.Equal(20, server.Requests.Count, "two listing pages and nine requests per registration");
     }
 
     // ----- create (create.rs) -----
@@ -143,6 +177,42 @@ static class WorkflowTests
         Assert.Contains("secret-key-id", report);
         Assert.Contains("api://client/access_as_user", report);
         Assert.Contains("Wrote details to", stdout.ToString());
+    }
+
+    public static async Task RedirectedCreateOutputStoresRecoveryReportPrivately()
+    {
+        using var server = new MockServer();
+        server.On("GET", "/v1.0/applications", 200, """{"value":[]}""");
+        server.On("GET", "/v1.0/organization", 200, Organization);
+        server.On("POST", "/v1.0/applications", 201, """{"id":"object","appId":"client"}""");
+        server.On("POST", "/v1.0/servicePrincipals", 201, """{"id":"service-principal"}""");
+        server.On("GET", "/v1.0/applications/object", 200,
+            """{"id":"object","appId":"client","displayName":"Sample","api":{"oauth2PermissionScopes":[]},"optionalClaims":{}}""");
+        server.On("PATCH", "/v1.0/applications/object", 204);
+        server.On("POST", "/v1.0/applications/object/addPassword", 200,
+            """{"secretText":"one-time-secret","keyId":"secret-key-id"}""");
+        using GraphClient graph = TestHelpers.Graph(server);
+        using var directory = new TempDirectory();
+        string badOutputDirectory = Path.Combine(directory.Path, "missing");
+        string recoveryDirectory = Path.Combine(directory.Path, "recovery");
+        Directory.CreateDirectory(recoveryDirectory);
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+
+        await Assert.ThrowsAsync<AppException>(() => Workflows.CreateAsync(
+            TestHelpers.Run("--name", "Sample", "--create-secret"), graph, stdout, stderr, badOutputDirectory,
+            stdoutIsRedirected: true, secureRecoveryDirectory: recoveryDirectory));
+
+        Assert.DoesNotContain("one-time-secret", stdout.ToString());
+        Assert.Contains(recoveryDirectory, stderr.ToString());
+        string reportPath = Directory.GetFiles(recoveryDirectory).Single();
+        Assert.Contains("one-time-secret", File.ReadAllText(reportPath));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(reportPath), "recovery report mode");
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+                File.GetUnixFileMode(recoveryDirectory), "pre-existing recovery directory is tightened to owner-only");
+        }
     }
 
     public static async Task ServicePrincipalFailureIsReportedWithoutAReport()
