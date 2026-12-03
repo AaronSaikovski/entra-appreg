@@ -1,0 +1,7 @@
+{
+  "name": "Contoso API",
+  "scope-name": "access_as_user",
+  "scope-consent": "users",
+  "create-secret": true,
+  "secret-expiry": 365
+}

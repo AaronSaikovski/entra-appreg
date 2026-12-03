@@ -1,0 +1,298 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
+
+/// <summary>Shared HTTP settings: no redirects, 10-second timeout.</summary>
+static class Http
+{
+    /// <summary>Creates a client that never follows redirects.</summary>
+    public static HttpClient CreateClient() =>
+        new(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(10) };
+
+    /// <summary>Creates a JSON request body.</summary>
+    public static StringContent JsonBody(string json) => new(json, Encoding.UTF8, "application/json");
+}
+
+/// <summary>A page of collection results.</summary>
+/// <param name="Items">The items collected.</param>
+/// <param name="HasMore">Whether more items exist beyond the limit.</param>
+sealed record PageResult(List<JsonNode?> Items, bool HasMore);
+
+/// <summary>An application and its settings relationships, already scrubbed of credentials.</summary>
+/// <param name="Application">Application properties.</param>
+/// <param name="Relationships">Owners, policies, federated credentials and similar.</param>
+sealed record RegistrationSettings(JsonObject Application, JsonObject Relationships);
+
+/// <summary>
+/// Microsoft Graph v1.0 client. Requests are single-shot (no retries), redirects are not
+/// followed, and failures report only the method, path and HTTP status.
+/// </summary>
+sealed class GraphClient : IDisposable
+{
+    private readonly HttpClient _http;
+    private readonly Uri _base;
+
+    /// <summary>Creates a client.</summary>
+    /// <param name="accessToken">Graph bearer token.</param>
+    /// <param name="baseUrl">Graph base URL, ending in "/v1.0/". Overridable for testing.</param>
+    public GraphClient(string accessToken, string baseUrl = "https://graph.microsoft.com/v1.0/")
+    {
+        _base = new Uri(baseUrl, UriKind.Absolute);
+        _http = Http.CreateClient();
+        _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+    }
+
+    /// <inheritdoc />
+    public void Dispose() => _http.Dispose();
+
+    /// <summary>Percent-encodes a path segment.</summary>
+    public static string Escape(string segment) => Uri.EscapeDataString(segment);
+
+    /// <summary>GETs a JSON object.</summary>
+    public async Task<JsonObject> GetObjectAsync(string path)
+    {
+        Uri url = Resolve(path);
+        return ParseObject((await SendAsync(HttpMethod.Get, url, null))!, HttpMethod.Get, url);
+    }
+
+    /// <summary>GETs a typed response.</summary>
+    public async Task<T> GetAsync<T>(string path, JsonTypeInfo<T> responseInfo)
+    {
+        Uri url = Resolve(path);
+        return Deserialize((await SendAsync(HttpMethod.Get, url, null))!, responseInfo, HttpMethod.Get, url);
+    }
+
+    /// <summary>GETs a JSON object, or null on 404.</summary>
+    public async Task<JsonObject?> GetOptionalObjectAsync(string path)
+    {
+        Uri url = Resolve(path);
+        string? body = await SendAsync(HttpMethod.Get, url, null, notFoundIsNull: true);
+        return body is null ? null : ParseObject(body, HttpMethod.Get, url);
+    }
+
+    /// <summary>POSTs a typed body and returns a typed response.</summary>
+    public async Task<TResponse> PostAsync<TRequest, TResponse>(
+        string path, TRequest body, JsonTypeInfo<TRequest> requestInfo, JsonTypeInfo<TResponse> responseInfo)
+    {
+        Uri url = Resolve(path);
+        string text = (await SendAsync(HttpMethod.Post, url, Http.JsonBody(JsonSerializer.Serialize(body, requestInfo))))!;
+        return Deserialize(text, responseInfo, HttpMethod.Post, url);
+    }
+
+    /// <summary>POSTs a typed body and returns the raw response object.</summary>
+    public async Task<JsonObject> PostForObjectAsync<TRequest>(string path, TRequest body, JsonTypeInfo<TRequest> requestInfo)
+    {
+        Uri url = Resolve(path);
+        string text = (await SendAsync(HttpMethod.Post, url, Http.JsonBody(JsonSerializer.Serialize(body, requestInfo))))!;
+        return ParseObject(text, HttpMethod.Post, url);
+    }
+
+    /// <summary>PATCHes a JSON object.</summary>
+    public async Task PatchAsync(string path, JsonObject body) =>
+        await SendAsync(HttpMethod.Patch, Resolve(path), Http.JsonBody(body.ToJsonString()));
+
+    /// <summary>Sends a DELETE.</summary>
+    public async Task DeleteAsync(string path) => await SendAsync(HttpMethod.Delete, Resolve(path), null);
+
+    /// <summary>Gets the single tenant organization.</summary>
+    /// <returns>Tenant ID and display name.</returns>
+    public async Task<(string Id, string DisplayName)> GetTenantAsync()
+    {
+        OrganizationList organizations = await GetAsync("organization?$select=id,displayName", AppJsonContext.Default.OrganizationList);
+        if (organizations.Value is not { Count: 1 } list)
+        {
+            throw new AppException("Graph must return exactly one tenant organization.");
+        }
+        return (JsonUtil.Required(list[0].Id, "id"), list[0].DisplayName ?? "");
+    }
+
+    /// <summary>Looks up an application by object ID, then by client ID.</summary>
+    /// <param name="reference">Object ID or client (application) ID.</param>
+    /// <returns>The application, or null if neither lookup finds it.</returns>
+    public async Task<JsonObject?> GetApplicationAsync(string reference)
+    {
+        JsonObject? byObjectId = await GetOptionalObjectAsync($"applications/{Escape(reference)}");
+        if (byObjectId is not null)
+        {
+            return byObjectId;
+        }
+        return await GetOptionalObjectAsync($"applications(appId='{Escape(reference.Replace("'", "''"))}')");
+    }
+
+    /// <summary>Follows collection pages, validating every next link.</summary>
+    /// <param name="query">First page path and query.</param>
+    /// <param name="limit">Stop after this many items, or null for all.</param>
+    public async Task<PageResult> GetPagesAsync(string query, int? limit = null)
+    {
+        Uri? next = Resolve(query);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        List<JsonNode?> items = [];
+        while (next is not null)
+        {
+            Uri url = next;
+            next = null;
+            if (!seen.Add(url.AbsoluteUri))
+            {
+                throw new AppException("Graph returned a repeated next-page link; stopping.");
+            }
+            JsonObject page = ParseObject((await SendAsync(HttpMethod.Get, url, null))!, HttpMethod.Get, url);
+            if (page["value"] is not JsonArray values)
+            {
+                throw new AppException("Graph application collection is missing a 'value' array.");
+            }
+            List<JsonNode?> batch = values.Select(item => item?.DeepClone()).ToList();
+
+            if (limit is int max)
+            {
+                int remaining = Math.Max(0, max - items.Count);
+                if (batch.Count > remaining)
+                {
+                    items.AddRange(batch.Take(remaining));
+                    return new PageResult(items, HasMore: true);
+                }
+            }
+            items.AddRange(batch);
+            string? nextLink = JsonUtil.Str(page, "@odata.nextLink");
+            if (limit is int cap && items.Count >= cap)
+            {
+                return new PageResult(items, HasMore: nextLink is not null);
+            }
+            next = nextLink is null ? null : ValidateNextLink(nextLink);
+        }
+        return new PageResult(items, HasMore: false);
+    }
+
+    /// <summary>Accepts a next link only on the same origin and under the base path.</summary>
+    /// <exception cref="AppException">If the link points anywhere else.</exception>
+    public Uri ValidateNextLink(string raw)
+    {
+        if (!Uri.TryCreate(_base, raw, out Uri? url))
+        {
+            throw new AppException("Graph returned an invalid next-page link.");
+        }
+        if (url.Scheme != _base.Scheme
+            || !string.Equals(url.Host, _base.Host, StringComparison.OrdinalIgnoreCase)
+            || url.Port != _base.Port
+            || url.UserInfo.Length > 0
+            || url.Fragment.Length > 0
+            || !url.AbsolutePath.StartsWith(_base.AbsolutePath, StringComparison.Ordinal))
+        {
+            throw new AppException("Graph returned a next-page link outside the trusted /v1.0/ endpoint.");
+        }
+        return url;
+    }
+
+    /// <summary>Reads an application and its settings relationships, scrubbed of credentials.</summary>
+    /// <param name="reference">Object ID or client ID.</param>
+    /// <returns>The settings, or null if the application does not exist.</returns>
+    public async Task<RegistrationSettings?> GetRegistrationSettingsAsync(string reference)
+    {
+        JsonObject? application = await GetApplicationAsync(reference);
+        if (application is null)
+        {
+            return null;
+        }
+        string objectId = JsonUtil.Required(application, "id");
+        JsonUtil.Required(application, "appId");
+        string objectPath = $"applications/{Escape(objectId)}";
+
+        // These two properties are only returned when explicitly selected.
+        JsonObject selected = await GetObjectAsync($"{objectPath}?$select=id,appId,authenticationBehaviors,managerApplications");
+        foreach (string field in (string[])["authenticationBehaviors", "managerApplications"])
+        {
+            if (!selected.TryGetPropertyValue(field, out JsonNode? value))
+            {
+                throw new AppException($"Graph omitted requested application setting {field}");
+            }
+            selected.Remove(field);
+            application[field] = value;
+        }
+
+        var relationships = new JsonObject();
+        foreach (string name in (string[])["owners", "federatedIdentityCredentials", "extensionProperties",
+                     "appManagementPolicies", "tokenIssuancePolicies", "tokenLifetimePolicies"])
+        {
+            PageResult pages = await GetPagesAsync($"{objectPath}/{name}");
+            relationships[name] = new JsonArray(pages.Items.ToArray());
+        }
+        relationships["createdOnBehalfOf"] = await GetOptionalObjectAsync($"{objectPath}/createdOnBehalfOf");
+        string logoUrl = JsonUtil.Str(application["info"], "logoUrl") ?? "";
+        relationships["logo"] = new JsonObject { ["present"] = logoUrl.Length > 0, ["url"] = logoUrl };
+
+        application.Remove("logo");
+        Redaction.ScrubCredentials(application);
+        foreach ((string name, JsonNode? value) in relationships)
+        {
+            if (name == "appManagementPolicies")
+            {
+                Redaction.ScrubAppManagementPolicies(value);
+            }
+            else
+            {
+                Redaction.ScrubCredentials(value);
+            }
+        }
+        return new RegistrationSettings(application, relationships);
+    }
+
+    private Uri Resolve(string path) => new(_base, path);
+
+    /// <summary>Sends one request. Never retries; never includes response bodies in errors.</summary>
+    /// <returns>The response body, or null for a 404 when <paramref name="notFoundIsNull"/> is set.</returns>
+    private async Task<string?> SendAsync(HttpMethod method, Uri url, HttpContent? content, bool notFoundIsNull = false)
+    {
+        using var request = new HttpRequestMessage(method, url) { Content = content };
+        HttpResponseMessage response;
+        try
+        {
+            response = await _http.SendAsync(request);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            throw TransportError(method, url);
+        }
+
+        using (response)
+        {
+            if (response.IsSuccessStatusCode)
+            {
+                return await response.Content.ReadAsStringAsync();
+            }
+            if (notFoundIsNull && response.StatusCode == HttpStatusCode.NotFound)
+            {
+                return null;
+            }
+            throw new AppException($"Microsoft Graph {method.Method} {url.AbsolutePath} failed with HTTP {(int)response.StatusCode}.");
+        }
+    }
+
+    private static JsonObject ParseObject(string body, HttpMethod method, Uri url)
+    {
+        try
+        {
+            return JsonNode.Parse(body) as JsonObject ?? throw TransportError(method, url);
+        }
+        catch (JsonException)
+        {
+            throw TransportError(method, url);
+        }
+    }
+
+    private static T Deserialize<T>(string body, JsonTypeInfo<T> info, HttpMethod method, Uri url)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize(body, info) ?? throw TransportError(method, url);
+        }
+        catch (JsonException)
+        {
+            throw TransportError(method, url);
+        }
+    }
+
+    private static AppException TransportError(HttpMethod method, Uri url) =>
+        new($"Microsoft Graph {method.Method} {url.AbsolutePath} request failed or returned invalid JSON.");
+}

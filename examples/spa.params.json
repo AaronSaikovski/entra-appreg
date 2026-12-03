@@ -1,0 +1,7 @@
+{
+  "name": "Contoso SPA",
+  "redirect-urls": [
+    "https://dev.example.com,https://www.dev.example.com",
+    "https://dev.example.com/auth/callback"
+  ]
+}
