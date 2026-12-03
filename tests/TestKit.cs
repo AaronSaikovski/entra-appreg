@@ -97,7 +97,7 @@ sealed record RecordedRequest(
 /// </summary>
 sealed class MockServer : IDisposable
 {
-    private sealed record Route(string Method, string Path, int Status, string? Body, (string Name, string Value)[] Headers);
+    private sealed record Route(string Method, string Path, int Status, string? Body, (string Name, string Value)[] Headers, TimeSpan BodyDelay = default);
 
     private readonly HttpListener _listener = new();
     private readonly List<Route> _routes = [];
@@ -135,6 +135,15 @@ sealed class MockServer : IDisposable
         lock (_routes)
         {
             _routes.Add(new Route(method, path, status, jsonBody, headers));
+        }
+    }
+
+    /// <summary>Adds a response whose headers and first byte are sent at once, and the rest of the body after a delay.</summary>
+    public void OnSlowBody(string method, string path, string jsonBody, TimeSpan delay)
+    {
+        lock (_routes)
+        {
+            _routes.Add(new Route(method, path, 200, jsonBody, [], delay));
         }
     }
 
@@ -219,8 +228,19 @@ sealed class MockServer : IDisposable
         {
             byte[] bytes = Encoding.UTF8.GetBytes(route.Body);
             response.ContentType = "application/json";
-            response.ContentLength64 = bytes.Length;
-            response.OutputStream.Write(bytes);
+            if (route.BodyDelay > TimeSpan.Zero)
+            {
+                response.SendChunked = true;
+                response.OutputStream.Write(bytes.AsSpan(0, 1));
+                response.OutputStream.Flush();
+                Thread.Sleep(route.BodyDelay);
+                response.OutputStream.Write(bytes.AsSpan(1));
+            }
+            else
+            {
+                response.ContentLength64 = bytes.Length;
+                response.OutputStream.Write(bytes);
+            }
         }
         response.Close();
     }
@@ -231,11 +251,107 @@ sealed class MockServer : IDisposable
         foreach (string pair in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             int equals = pair.IndexOf('=');
-            string key = Uri.UnescapeDataString(equals < 0 ? pair : pair[..equals]);
-            string value = equals < 0 ? "" : Uri.UnescapeDataString(pair[(equals + 1)..]);
+            string key = System.Uri.UnescapeDataString(equals < 0 ? pair : pair[..equals]);
+            string value = equals < 0 ? "" : System.Uri.UnescapeDataString(pair[(equals + 1)..]);
             values[key] = value;
         }
         return values;
+    }
+}
+
+/// <summary>A request seen by <see cref="FakeVault"/>.</summary>
+sealed record VaultRequest(string Method, Uri Uri, string? Authorization, string Body);
+
+/// <summary>
+/// An in-process Key Vault for the SDK's HTTP transport. It answers unauthenticated requests with
+/// Key Vault's bearer challenge (as the real service does) and authenticated ones with the
+/// configured response. Every request is recorded.
+/// </summary>
+sealed class FakeVault(int status, string? body, params (string Name, string Value)[] headers) : HttpMessageHandler
+{
+    private readonly List<VaultRequest> _requests = [];
+
+    public IReadOnlyList<VaultRequest> Requests => _requests;
+
+    /// <summary>Requests that carried a bearer token (the challenge probe is excluded).</summary>
+    public IReadOnlyList<VaultRequest> AuthorizedRequests => _requests.Where(r => r.Authorization is not null).ToList();
+
+    public Azure.Core.Pipeline.HttpPipelineTransport Transport() => new Azure.Core.Pipeline.HttpClientTransport(this);
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        string content = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
+        string? authorization = request.Headers.Authorization?.ToString();
+        _requests.Add(new VaultRequest(request.Method.Method, request.RequestUri!, authorization, content));
+        if (authorization is null)
+        {
+            var challenge = new HttpResponseMessage(HttpStatusCode.Unauthorized) { Content = new StringContent("") };
+            challenge.Headers.TryAddWithoutValidation("WWW-Authenticate",
+                "Bearer authorization=\"https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000\", resource=\"https://vault.azure.net\"");
+            return challenge;
+        }
+        var response = new HttpResponseMessage((HttpStatusCode)status)
+        {
+            Content = new StringContent(body ?? "", Encoding.UTF8, "application/json"),
+        };
+        foreach ((string name, string value) in headers)
+        {
+            response.Headers.TryAddWithoutValidation(name, value);
+        }
+        return response;
+    }
+}
+
+/// <summary>A token credential that returns a fixed token and counts calls.</summary>
+sealed class FakeCredential(string token = "vault-token") : Azure.Core.TokenCredential
+{
+    public int Calls { get; private set; }
+
+    public override Azure.Core.AccessToken GetToken(Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken)
+    {
+        Calls++;
+        return new Azure.Core.AccessToken(token, DateTimeOffset.UtcNow.AddHours(1));
+    }
+
+    public override ValueTask<Azure.Core.AccessToken> GetTokenAsync(Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken) =>
+        new(GetToken(requestContext, cancellationToken));
+}
+
+/// <summary>Temporarily replaces an environment variable.</summary>
+sealed class EnvironmentOverride : IDisposable
+{
+    private readonly string _name;
+    private readonly string? _previous;
+
+    public EnvironmentOverride(string name, string? value)
+    {
+        _name = name;
+        _previous = Environment.GetEnvironmentVariable(name);
+        Environment.SetEnvironmentVariable(name, value);
+    }
+
+    public void Dispose() => Environment.SetEnvironmentVariable(_name, _previous);
+}
+
+/// <summary>Temporarily captures Console.Out and Console.Error.</summary>
+sealed class ConsoleCapture : IDisposable
+{
+    private readonly TextWriter _out = Console.Out;
+    private readonly TextWriter _error = Console.Error;
+
+    public StringWriter Out { get; } = new();
+    public StringWriter Error { get; } = new();
+
+    public ConsoleCapture()
+    {
+        Console.SetOut(Out);
+        Console.SetError(Error);
+    }
+
+    public void Dispose()
+    {
+        Console.SetOut(_out);
+        Console.SetError(_error);
     }
 }
 

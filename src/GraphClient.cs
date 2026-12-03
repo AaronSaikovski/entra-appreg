@@ -5,12 +5,27 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 
-/// <summary>Shared HTTP settings: no redirects, 10-second timeout.</summary>
+/// <summary>Shared HTTP settings: no redirects, 10-second timeout, compressed responses, HTTP/2 when available.</summary>
 static class Http
 {
-    /// <summary>Creates a client that never follows redirects.</summary>
+    /// <summary>Per-request deadline, covering headers and body.</summary>
+    public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>Creates a client that never follows redirects and accepts gzip/deflate/Brotli responses.</summary>
     public static HttpClient CreateClient() =>
-        new(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(10) };
+        new(new SocketsHttpHandler { AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.All })
+        {
+            Timeout = Timeout,
+        };
+
+    /// <summary>Creates a request that prefers HTTP/2 (multiplexed) and falls back to HTTP/1.1.</summary>
+    public static HttpRequestMessage Request(HttpMethod method, Uri url, HttpContent? content = null) =>
+        new(method, url)
+        {
+            Content = content,
+            Version = HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+        };
 
     /// <summary>Creates a JSON request body.</summary>
     public static StringContent JsonBody(string json) => new(json, Encoding.UTF8, "application/json");
@@ -34,13 +49,16 @@ sealed class GraphClient : IDisposable
 {
     private readonly HttpClient _http;
     private readonly Uri _base;
+    private readonly TimeSpan _timeout;
 
     /// <summary>Creates a client.</summary>
     /// <param name="accessToken">Graph bearer token.</param>
     /// <param name="baseUrl">Graph base URL, ending in "/v1.0/". Overridable for testing.</param>
-    public GraphClient(string accessToken, string baseUrl = "https://graph.microsoft.com/v1.0/")
+    /// <param name="timeout">Per-request deadline (headers and body); defaults to <see cref="Http.Timeout"/>. Overridable for testing.</param>
+    public GraphClient(string accessToken, string baseUrl = "https://graph.microsoft.com/v1.0/", TimeSpan? timeout = null)
     {
         _base = new Uri(baseUrl, UriKind.Absolute);
+        _timeout = timeout ?? Http.Timeout;
         _http = Http.CreateClient();
         _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
     }
@@ -52,50 +70,48 @@ sealed class GraphClient : IDisposable
     public static string Escape(string segment) => Uri.EscapeDataString(segment);
 
     /// <summary>GETs a JSON object.</summary>
-    public async Task<JsonObject> GetObjectAsync(string path)
+    public Task<JsonObject> GetObjectAsync(string path)
     {
         Uri url = Resolve(path);
-        return ParseObject((await SendAsync(HttpMethod.Get, url, null))!, HttpMethod.Get, url);
+        return SendAsync(HttpMethod.Get, url, null, ParseObjectAsync);
     }
 
     /// <summary>GETs a typed response.</summary>
-    public async Task<T> GetAsync<T>(string path, JsonTypeInfo<T> responseInfo)
+    public Task<T> GetAsync<T>(string path, JsonTypeInfo<T> responseInfo)
     {
         Uri url = Resolve(path);
-        return Deserialize((await SendAsync(HttpMethod.Get, url, null))!, responseInfo, HttpMethod.Get, url);
+        return SendAsync(HttpMethod.Get, url, null, (body, ct) => DeserializeAsync(body, responseInfo, ct));
     }
 
     /// <summary>GETs a JSON object, or null on 404.</summary>
     public async Task<JsonObject?> GetOptionalObjectAsync(string path)
     {
         Uri url = Resolve(path);
-        string? body = await SendAsync(HttpMethod.Get, url, null, notFoundIsNull: true);
-        return body is null ? null : ParseObject(body, HttpMethod.Get, url);
+        return await SendAsync<JsonObject?>(HttpMethod.Get, url, null, async (body, ct) => await ParseObjectAsync(body, ct), notFoundIsNull: true);
     }
 
     /// <summary>POSTs a typed body and returns a typed response.</summary>
-    public async Task<TResponse> PostAsync<TRequest, TResponse>(
+    public Task<TResponse> PostAsync<TRequest, TResponse>(
         string path, TRequest body, JsonTypeInfo<TRequest> requestInfo, JsonTypeInfo<TResponse> responseInfo)
     {
         Uri url = Resolve(path);
-        string text = (await SendAsync(HttpMethod.Post, url, Http.JsonBody(JsonSerializer.Serialize(body, requestInfo))))!;
-        return Deserialize(text, responseInfo, HttpMethod.Post, url);
+        return SendAsync(HttpMethod.Post, url, Http.JsonBody(JsonSerializer.Serialize(body, requestInfo)),
+            (response, ct) => DeserializeAsync(response, responseInfo, ct));
     }
 
     /// <summary>POSTs a typed body and returns the raw response object.</summary>
-    public async Task<JsonObject> PostForObjectAsync<TRequest>(string path, TRequest body, JsonTypeInfo<TRequest> requestInfo)
+    public Task<JsonObject> PostForObjectAsync<TRequest>(string path, TRequest body, JsonTypeInfo<TRequest> requestInfo)
     {
         Uri url = Resolve(path);
-        string text = (await SendAsync(HttpMethod.Post, url, Http.JsonBody(JsonSerializer.Serialize(body, requestInfo))))!;
-        return ParseObject(text, HttpMethod.Post, url);
+        return SendAsync(HttpMethod.Post, url, Http.JsonBody(JsonSerializer.Serialize(body, requestInfo)), ParseObjectAsync);
     }
 
     /// <summary>PATCHes a JSON object.</summary>
-    public async Task PatchAsync(string path, JsonObject body) =>
-        await SendAsync(HttpMethod.Patch, Resolve(path), Http.JsonBody(body.ToJsonString()));
+    public Task PatchAsync(string path, JsonObject body) =>
+        SendAsync(HttpMethod.Patch, Resolve(path), Http.JsonBody(body.ToJsonString()), IgnoreBody);
 
     /// <summary>Sends a DELETE.</summary>
-    public async Task DeleteAsync(string path) => await SendAsync(HttpMethod.Delete, Resolve(path), null);
+    public Task DeleteAsync(string path) => SendAsync(HttpMethod.Delete, Resolve(path), null, IgnoreBody);
 
     /// <summary>Gets the single tenant organization.</summary>
     /// <returns>Tenant ID and display name.</returns>
@@ -138,17 +154,19 @@ sealed class GraphClient : IDisposable
             {
                 throw new AppException("Graph returned a repeated next-page link; stopping.");
             }
-            JsonObject page = ParseObject((await SendAsync(HttpMethod.Get, url, null))!, HttpMethod.Get, url);
+            JsonObject page = await SendAsync(HttpMethod.Get, url, null, ParseObjectAsync);
             if (page["value"] is not JsonArray values)
             {
                 throw new AppException("Graph application collection is missing a 'value' array.");
             }
-            List<JsonNode?> batch = values.Select(item => item?.DeepClone()).ToList();
+            // Detach the items from the page (Clear unparents them) instead of deep-copying each one.
+            JsonNode?[] batch = values.ToArray();
+            values.Clear();
 
             if (limit is int max)
             {
                 int remaining = Math.Max(0, max - items.Count);
-                if (batch.Count > remaining)
+                if (batch.Length > remaining)
                 {
                     items.AddRange(batch.Take(remaining));
                     return new PageResult(items, HasMore: true);
@@ -163,6 +181,33 @@ sealed class GraphClient : IDisposable
             next = nextLink is null ? null : ValidateNextLink(nextLink);
         }
         return new PageResult(items, HasMore: false);
+    }
+
+    /// <summary>Streams collection items without retaining or cloning all pages.</summary>
+    public async IAsyncEnumerable<JsonNode?> GetItemsAsync(string query)
+    {
+        Uri? next = Resolve(query);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        while (next is not null)
+        {
+            Uri url = next;
+            next = null;
+            if (!seen.Add(url.AbsoluteUri))
+            {
+                throw new AppException("Graph returned a repeated next-page link; stopping.");
+            }
+            JsonObject page = await SendAsync(HttpMethod.Get, url, null, ParseObjectAsync);
+            if (page["value"] is not JsonArray values)
+            {
+                throw new AppException("Graph application collection is missing a 'value' array.");
+            }
+            foreach (JsonNode? item in values)
+            {
+                yield return item;
+            }
+            string? nextLink = JsonUtil.Str(page, "@odata.nextLink");
+            next = nextLink is null ? null : ValidateNextLink(nextLink);
+        }
     }
 
     /// <summary>Accepts a next link only on the same origin and under the base path.</summary>
@@ -211,14 +256,20 @@ sealed class GraphClient : IDisposable
             application[field] = value;
         }
 
+        string[] names = ["owners", "federatedIdentityCredentials", "extensionProperties",
+            "appManagementPolicies", "tokenIssuancePolicies", "tokenLifetimePolicies"];
+        Task<PageResult>[] relationshipTasks = names
+            .Select(name => GetPagesAsync($"{objectPath}/{name}"))
+            .ToArray();
+        Task<JsonObject?> creatorTask = GetOptionalObjectAsync($"{objectPath}/createdOnBehalfOf");
+        PageResult[] pages = await Task.WhenAll(relationshipTasks);
+        JsonObject? creator = await creatorTask;
         var relationships = new JsonObject();
-        foreach (string name in (string[])["owners", "federatedIdentityCredentials", "extensionProperties",
-                     "appManagementPolicies", "tokenIssuancePolicies", "tokenLifetimePolicies"])
+        for (int i = 0; i < names.Length; i++)
         {
-            PageResult pages = await GetPagesAsync($"{objectPath}/{name}");
-            relationships[name] = new JsonArray(pages.Items.ToArray());
+            relationships[names[i]] = new JsonArray(pages[i].Items.ToArray());
         }
-        relationships["createdOnBehalfOf"] = await GetOptionalObjectAsync($"{objectPath}/createdOnBehalfOf");
+        relationships["createdOnBehalfOf"] = creator;
         string logoUrl = JsonUtil.Str(application["info"], "logoUrl") ?? "";
         relationships["logo"] = new JsonObject { ["present"] = logoUrl.Length > 0, ["url"] = logoUrl };
 
@@ -240,58 +291,57 @@ sealed class GraphClient : IDisposable
 
     private Uri Resolve(string path) => new(_base, path);
 
-    /// <summary>Sends one request. Never retries; never includes response bodies in errors.</summary>
-    /// <returns>The response body, or null for a 404 when <paramref name="notFoundIsNull"/> is set.</returns>
-    private async Task<string?> SendAsync(HttpMethod method, Uri url, HttpContent? content, bool notFoundIsNull = false)
+    /// <summary>
+    /// Sends one request and parses the body straight from the response stream. Never retries;
+    /// never includes response bodies in errors. The deadline covers the headers and the body.
+    /// </summary>
+    /// <returns>The parsed body, or default for a 404 when <paramref name="notFoundIsNull"/> is set.</returns>
+    private async Task<T> SendAsync<T>(
+        HttpMethod method, Uri url, HttpContent? content, Func<Stream, CancellationToken, ValueTask<T>> read, bool notFoundIsNull = false)
     {
-        using var request = new HttpRequestMessage(method, url) { Content = content };
+        using var deadline = new CancellationTokenSource(_timeout);
+        using HttpRequestMessage request = Http.Request(method, url, content);
         HttpResponseMessage response;
         try
         {
-            response = await _http.SendAsync(request);
+            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
         {
             throw TransportError(method, url);
         }
 
         using (response)
         {
-            if (response.IsSuccessStatusCode)
+            if (!response.IsSuccessStatusCode)
             {
-                return await response.Content.ReadAsStringAsync();
+                if (notFoundIsNull && response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    return default!;
+                }
+                throw new AppException($"Microsoft Graph {method.Method} {url.AbsolutePath} failed with HTTP {(int)response.StatusCode}.");
             }
-            if (notFoundIsNull && response.StatusCode == HttpStatusCode.NotFound)
+            try
             {
-                return null;
+                await using Stream body = await response.Content.ReadAsStreamAsync(deadline.Token);
+                return await read(body, deadline.Token);
             }
-            throw new AppException($"Microsoft Graph {method.Method} {url.AbsolutePath} failed with HTTP {(int)response.StatusCode}.");
+            catch (Exception ex) when (ex is JsonException or IOException or HttpRequestException or OperationCanceledException)
+            {
+                throw TransportError(method, url);
+            }
         }
     }
 
-    private static JsonObject ParseObject(string body, HttpMethod method, Uri url)
-    {
-        try
-        {
-            return JsonNode.Parse(body) as JsonObject ?? throw TransportError(method, url);
-        }
-        catch (JsonException)
-        {
-            throw TransportError(method, url);
-        }
-    }
+    private static ValueTask<bool> IgnoreBody(Stream body, CancellationToken cancellationToken) => ValueTask.FromResult(true);
 
-    private static T Deserialize<T>(string body, JsonTypeInfo<T> info, HttpMethod method, Uri url)
-    {
-        try
-        {
-            return JsonSerializer.Deserialize(body, info) ?? throw TransportError(method, url);
-        }
-        catch (JsonException)
-        {
-            throw TransportError(method, url);
-        }
-    }
+    private static async ValueTask<JsonObject> ParseObjectAsync(Stream body, CancellationToken cancellationToken) =>
+        await JsonNode.ParseAsync(body, cancellationToken: cancellationToken) as JsonObject
+            ?? throw new JsonException("Expected a JSON object.");
+
+    private static async ValueTask<T> DeserializeAsync<T>(Stream body, JsonTypeInfo<T> info, CancellationToken cancellationToken) =>
+        await JsonSerializer.DeserializeAsync(body, info, cancellationToken)
+            ?? throw new JsonException("Expected a JSON value.");
 
     private static AppException TransportError(HttpMethod method, Uri url) =>
         new($"Microsoft Graph {method.Method} {url.AbsolutePath} request failed or returned invalid JSON.");

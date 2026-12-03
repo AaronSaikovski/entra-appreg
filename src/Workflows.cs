@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Azure.Core;
 
 /// <summary>The command implementations.</summary>
 static class Workflows
@@ -91,48 +92,72 @@ static class Workflows
     // ----- export -----
 
     /// <summary>Writes a Markdown snapshot of one or all registrations and prints its path.</summary>
-    public static async Task ExportAsync(Options options, GraphClient graph, string directory, TextWriter stdout)
+    public static async Task ExportAsync(
+        Options options,
+        GraphClient graph,
+        string directory,
+        TextWriter stdout,
+        string? stagingDirectory = null)
     {
-        List<string> ids = options.All
-            ? (await graph.GetPagesAsync("applications?$select=id&$top=999")).Items.Select(item => JsonUtil.Required(item, "id")).ToList()
-            : [options["appid"] ?? ""];
-
-        string timestamp = TextUtil.FormatTime(DateTimeOffset.UtcNow);
-        var markdown = new StringBuilder()
-            .Append("# Application registration settings\n\n")
-            .Append($"Exported at: {timestamp}\n\n")
-            .Append(MarkdownExport.Preamble);
-        if (ids.Count == 0)
-        {
-            markdown.Append("No application registrations found.\n");
-        }
-
+        using FileStream staging = Reports.CreateStagingFile(stagingDirectory);
+        int count = 0;
         string outputName = "all-registrations";
-        for (int i = 0; i < ids.Count; i++)
+        using (TextWriter writer = Reports.CreateUtf8Writer(staging))
         {
-            RegistrationSettings settings = await graph.GetRegistrationSettingsAsync(ids[i])
-                ?? throw new AppException("Application registration was not found by object ID or client ID");
+            var markdown = new StringBuilder()
+                .Append("# Application registration settings\n\n")
+                .Append($"Exported at: {TextUtil.FormatTime(DateTimeOffset.UtcNow)}\n\n")
+                .Append(MarkdownExport.Preamble);
+            Reports.WritePlatformText(writer, markdown);
+            markdown.Clear();
+
+            async Task AppendRegistrationAsync(string id)
+            {
+                RegistrationSettings settings = await graph.GetRegistrationSettingsAsync(id)
+                    ?? throw new AppException("Application registration was not found by object ID or client ID");
+                if (options.All)
+                {
+                    if (count > 0)
+                    {
+                        markdown.Append("****\n\n");
+                    }
+                    markdown.Append($"## Registration {count + 1}\n\n");
+                    MarkdownExport.AppendSections(markdown, "###", settings);
+                }
+                else
+                {
+                    outputName = JsonUtil.Str(settings.Application, "displayName") ?? "";
+                    MarkdownExport.AppendSections(markdown, "##", settings);
+                }
+                count++;
+                Reports.WritePlatformText(writer, markdown);
+                markdown.Clear();
+            }
+
             if (options.All)
             {
-                if (i > 0)
+                await foreach (JsonNode? item in graph.GetItemsAsync("applications?$select=id&$top=999"))
                 {
-                    markdown.Append("****\n\n");
+                    await AppendRegistrationAsync(JsonUtil.Required(item, "id"));
                 }
-                markdown.Append($"## Registration {i + 1}\n\n");
-                MarkdownExport.AppendSections(markdown, "###", settings);
+                if (count == 0)
+                {
+                    markdown.Append("No application registrations found.\n");
+                    Reports.WritePlatformText(writer, markdown);
+                }
             }
             else
             {
-                outputName = JsonUtil.Str(settings.Application, "displayName") ?? "";
-                MarkdownExport.AppendSections(markdown, "##", settings);
+                await AppendRegistrationAsync(options["appid"] ?? "");
             }
+            writer.Flush();
         }
 
-        // Every Graph read has succeeded; only now is a file created.
+        // Every Graph read has succeeded; only now is the output file created.
         string path;
         try
         {
-            path = Reports.WriteSettings(directory, outputName, TextUtil.PlatformNewlines(markdown.ToString()));
+            path = Reports.WriteSettingsFromStream(directory, outputName, staging);
         }
         catch (AppException ex)
         {
@@ -273,7 +298,15 @@ static class Workflows
     /// a client secret (stored in Key Vault or in the report). All validation and read-only checks
     /// happen before anything is created.
     /// </summary>
-    public static async Task CreateAsync(Options options, GraphClient graph, TextWriter stdout, TextWriter stderr, string reportDirectory)
+    public static async Task CreateAsync(
+        Options options,
+        GraphClient graph,
+        TextWriter stdout,
+        TextWriter stderr,
+        string reportDirectory,
+        bool stdoutIsRedirected = true,
+        string? secureRecoveryDirectory = null,
+        KeyVaultAccess? keyVault = null)
     {
         if (options["appid"] is { } reference && reference != "no-id")
         {
@@ -297,6 +330,10 @@ static class Workflows
         ScopeSettings? scope = ScopeSettings.Resolve(options, name, usage: true);
         SecretLifetime? lifetime = ResolveLifetime(options);
         VaultTarget? vault = ResolveVault(options);
+        // The Key Vault token (az, about a second) is fetched now so it overlaps the Graph checks below,
+        // and is awaited before anything is created so a sign-in problem changes nothing.
+        KeyVaultAccess? vaultAccess = vault is null ? null : keyVault ?? new KeyVaultAccess(AzureCli.CreateCredential());
+        Task<AccessToken>? vaultTokenTask = vaultAccess is null ? null : AzureCli.GetTokenAsync(vaultAccess.Credential, AzureCli.VaultScope);
 
         string filter = Uri.EscapeDataString($"displayName eq '{name.Replace("'", "''")}'");
         PageResult duplicates = await graph.GetPagesAsync($"applications?$filter={filter}&$select=id&$top=1", limit: 1);
@@ -305,7 +342,7 @@ static class Workflows
             throw new UsageException($"An app registration named {TextUtil.DebugQuote(name)} already exists in this tenant. Choose a different --name, or use --appid to reference an existing registration.");
         }
         (string tenantId, _) = await graph.GetTenantAsync();
-        string? vaultToken = vault is null ? null : await AzureCli.GetTokenAsync(AzureCli.VaultResource);
+        AccessToken? vaultToken = vaultTokenTask is null ? null : await vaultTokenTask;
         if (redirects.Count == 0)
         {
             stderr.WriteLine("Warning: no --redirect-urls given. The app cannot sign anyone in until a SPA redirect URI is added (Entra admin center > App registrations > Authentication).");
@@ -369,7 +406,7 @@ static class Workflows
             string value = JsonUtil.Required(reply, "secretText");
             string? keyId = JsonUtil.Str(reply, "keyId");
 
-            if (vault is not null && vaultToken is not null)
+            if (vault is not null && vaultAccess is not null && vaultToken is { } token)
             {
                 var tags = new Dictionary<string, string>(StringComparer.Ordinal) { ["entra-client-id"] = clientId };
                 if (keyId is not null)
@@ -378,7 +415,8 @@ static class Workflows
                 }
                 try
                 {
-                    vaultId = await KeyVault.SetSecretAsync(vault.Uri, vaultToken, vault.Name, value, lifetime.End, lifetime.Start, tags);
+                    vaultId = await KeyVault.SetSecretAsync(
+                        vault.Uri, new StaticTokenCredential(token), vault.Name, value, lifetime.End, lifetime.Start, tags, vaultAccess.Transport);
                 }
                 catch (AppException ex)
                 {
@@ -386,7 +424,7 @@ static class Workflows
                     var recoverySecret = new ReportSecret(description, keyId, value, lifetime.Start, lifetime.End, vault.Name, vault.Uri, VaultId: null);
                     string recovery = BuildCreateReport(new CreateReport(
                         name, audience, tenantId, objectId, clientId, servicePrincipalId, redirects, scopeReport, recoverySecret));
-                    WriteCreateReport(reportDirectory, name, recovery, stdout, stderr);
+                    WriteCreateReport(reportDirectory, name, recovery, stdout, stderr, stdoutIsRedirected, secureRecoveryDirectory);
                     throw new AppException($"{ex.Message}; the plaintext secret is retained in the report.");
                 }
             }
@@ -403,7 +441,7 @@ static class Workflows
             : new ReportSecret(secret.Description, secret.KeyId, secret.Value, secret.Start, secret.End, vault?.Name, vault?.Uri, vaultId);
         string contents = BuildCreateReport(new CreateReport(
             name, audience, tenantId, objectId, clientId, servicePrincipalId, redirects, scopeReport, reportSecret));
-        WriteCreateReport(reportDirectory, name, contents, stdout, stderr);
+        WriteCreateReport(reportDirectory, name, contents, stdout, stderr, stdoutIsRedirected, secureRecoveryDirectory);
 
         if (secret is not null && secret.KeyId is null)
         {
@@ -603,8 +641,15 @@ static class Workflows
         return output.ToString();
     }
 
-    /// <summary>Writes the report; if that fails, prints it so nothing (including a secret) is lost.</summary>
-    private static void WriteCreateReport(string directory, string name, string contents, TextWriter stdout, TextWriter stderr)
+    /// <summary>Writes the report; redirected output uses a private recovery file instead of printing secrets.</summary>
+    private static void WriteCreateReport(
+        string directory,
+        string name,
+        string contents,
+        TextWriter stdout,
+        TextWriter stderr,
+        bool stdoutIsRedirected,
+        string? secureRecoveryDirectory)
     {
         contents = TextUtil.PlatformNewlines(contents);
         try
@@ -614,8 +659,24 @@ static class Workflows
         }
         catch (AppException ex)
         {
-            stderr.WriteLine($"Could not write the output file: {ex.Message}\nPrinting the values here instead so they are not lost:");
-            stdout.WriteLine(contents);
+            if (!stdoutIsRedirected)
+            {
+                stderr.WriteLine($"Could not write the output file: {ex.Message}\nPrinting the values here instead so they are not lost:");
+                stdout.WriteLine(contents);
+            }
+            else
+            {
+                try
+                {
+                    string recoveryDirectory = Reports.EnsurePrivateDirectory(secureRecoveryDirectory ?? Reports.DefaultRecoveryDirectory());
+                    string recoveryPath = Reports.WriteReport(recoveryDirectory, $"{name}-recovery", contents);
+                    stderr.WriteLine($"Could not write the output file: {ex.Message}\nSensitive report saved to {recoveryPath}.");
+                }
+                catch (Exception recoveryException) when (recoveryException is AppException or IOException or UnauthorizedAccessException)
+                {
+                    stderr.WriteLine("Could not write the output file or create a private recovery report. Sensitive values were not printed because stdout is redirected.");
+                }
+            }
             throw;
         }
     }

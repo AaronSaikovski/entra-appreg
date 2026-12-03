@@ -11,9 +11,10 @@
 #:include GraphTests.cs
 #:include FileAndVaultTests.cs
 #:include WorkflowTests.cs
+#:include EntryAndAuthTests.cs
 
-// Test runner for entra-appreg. Ports the Rust unit tests; HTTP tests run against a local
-// mock server, so they exercise the real HttpClient settings (no redirects, single requests).
+// Test runner for entra-appreg. HTTP tests run against a local mock server (Graph) or an
+// in-process fake transport (Key Vault SDK), so they exercise the real client settings.
 //
 // Run all tests:        dotnet tests/entra-appreg.tests.cs
 // Run matching tests:   dotnet tests/entra-appreg.tests.cs -- Graph
@@ -27,6 +28,7 @@ Type[] suites =
 [
     typeof(CliTests), typeof(GraphTests), typeof(ExportTests),
     typeof(ReportTests), typeof(KeyVaultTests), typeof(WorkflowTests),
+    typeof(EntryTests), typeof(AuthTests),
 ];
 string? filter = args.FirstOrDefault();
 int passed = 0;

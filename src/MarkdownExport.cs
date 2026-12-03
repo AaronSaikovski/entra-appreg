@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -11,6 +12,8 @@ static class MarkdownExport
         "Includes populated application properties and application-owned settings relationships. Nulls, blank strings, empty collections and sections with no remaining values are omitted recursively. False, zero and populated unknown properties are preserved.\n\n" +
         "Credential exclusions: passwordCredentials, secret values, private/public key material and certificate bytes are omitted recursively. Management-policy password restriction settings are retained, with injected credential material removed. Certificate metadata and federated identity configuration are retained. Logo presence and URL are recorded from info.logoUrl; image bytes and byte length are not fetched.\n\n" +
         "Limits: owners and createdOnBehalfOf may expose only IDs/types under Graph's limited-information permissions. Enterprise application/service principal settings, consent grants, assignments, provisioning/synchronization state, and inherited tenant-wide policies are not included. Reads are sequential, not an atomic point-in-time transaction.\n\n";
+
+    private static readonly SearchValues<char> Special = SearchValues.Create("&<>\"'\\`*_[]#|~\n\r\u2028\u2029");
 
     /// <summary>Appends each populated section of a registration.</summary>
     public static void AppendSections(StringBuilder output, string heading, RegistrationSettings settings)
@@ -30,77 +33,63 @@ static class MarkdownExport
         ];
         foreach ((string title, JsonNode? value) in sections)
         {
-            if (Prune(value) is not { } pruned)
+            if (IsEmpty(value))
             {
                 continue;
             }
             output.Append($"{heading} {title}\n\n");
-            RenderValue(output, pruned, 0);
+            RenderValue(output, value!, 0);
             output.Append('\n');
         }
     }
 
     /// <summary>
-    /// Returns a copy without nulls, blank strings, or empty arrays and objects (recursively).
-    /// False, zero and other values are kept; numbers keep their exact original text.
+    /// Whether a value has nothing to show: null, a blank string, or an array/object whose values
+    /// are all empty (recursively). False and zero are not empty.
     /// </summary>
-    public static JsonNode? Prune(JsonNode? node)
+    public static bool IsEmpty(JsonNode? node) => node switch
     {
-        switch (node)
-        {
-            case null:
-                return null;
-            case JsonObject obj:
-                var prunedObject = new JsonObject();
-                foreach ((string key, JsonNode? child) in obj)
-                {
-                    if (Prune(child) is { } kept)
-                    {
-                        prunedObject[key] = kept;
-                    }
-                }
-                return prunedObject.Count == 0 ? null : prunedObject;
-            case JsonArray array:
-                var prunedArray = new JsonArray();
-                foreach (JsonNode? child in array)
-                {
-                    if (Prune(child) is { } kept)
-                    {
-                        prunedArray.Add(kept);
-                    }
-                }
-                return prunedArray.Count == 0 ? null : prunedArray;
-            case JsonValue value when value.GetValueKind() == JsonValueKind.String
-                                      && string.IsNullOrWhiteSpace(value.GetValue<string>()):
-                return null;
-            default:
-                return node.DeepClone();
-        }
-    }
+        null => true,
+        JsonObject obj => obj.All(property => IsEmpty(property.Value)),
+        JsonArray array => array.All(IsEmpty),
+        JsonValue value when value.GetValueKind() == JsonValueKind.String => string.IsNullOrWhiteSpace(value.GetValue<string>()),
+        _ => false,
+    };
 
-    /// <summary>Renders a value as nested Markdown bullets with keys sorted ordinally.</summary>
+    /// <summary>
+    /// Renders a value as nested Markdown bullets with keys sorted ordinally, skipping empty values
+    /// in place (no pruned copy is built). Numbers keep their exact original text.
+    /// </summary>
     public static void RenderValue(StringBuilder output, JsonNode node, int indent)
     {
         switch (node)
         {
             case JsonObject obj:
                 output.Append('\n');
-                foreach (string key in obj.Select(property => property.Key).Order(StringComparer.Ordinal))
+                foreach (string key in obj.Where(property => !IsEmpty(property.Value)).Select(property => property.Key).Order(StringComparer.Ordinal))
                 {
-                    output.Append(' ', indent).Append("- **").Append(EscapeText(key)).Append("**: ");
+                    output.Append(' ', indent).Append("- **");
+                    AppendEscaped(output, key);
+                    output.Append("**: ");
                     RenderValue(output, obj[key]!, indent + 2);
                 }
                 break;
             case JsonArray array:
                 output.Append('\n');
-                for (int i = 0; i < array.Count; i++)
+                int item = 0;
+                foreach (JsonNode? child in array)
                 {
-                    output.Append(' ', indent).Append($"- **Item {i + 1}**: ");
-                    RenderValue(output, array[i]!, indent + 2);
+                    if (IsEmpty(child))
+                    {
+                        continue;
+                    }
+                    output.Append(' ', indent).Append("- **Item ").Append(++item).Append("**: ");
+                    RenderValue(output, child!, indent + 2);
                 }
                 break;
             case JsonValue value when value.GetValueKind() == JsonValueKind.String:
-                output.Append(EscapeText(value.GetValue<string>())).Append('\n');
+                AppendEscaped(output, value.GetValue<string>());
+                output.Append('\n');
                 break;
             default:
                 output.Append(node.ToJsonString()).Append('\n');
@@ -108,12 +97,20 @@ static class MarkdownExport
         }
     }
 
-    /// <summary>Escapes HTML and Markdown syntax so Graph values cannot inject formatting or links.</summary>
-    public static string EscapeText(string value)
+    /// <summary>Appends escaped text, copying runs of ordinary characters in one call.</summary>
+    private static void AppendEscaped(StringBuilder output, string value)
     {
-        var output = new StringBuilder(value.Length);
-        foreach (char c in value)
+        ReadOnlySpan<char> remaining = value;
+        while (true)
         {
+            int index = remaining.IndexOfAny(Special);
+            if (index < 0)
+            {
+                output.Append(remaining);
+                return;
+            }
+            output.Append(remaining[..index]);
+            char c = remaining[index];
             switch (c)
             {
                 case '&': output.Append("&amp;"); break;
@@ -121,17 +118,10 @@ static class MarkdownExport
                 case '>': output.Append("&gt;"); break;
                 case '"': output.Append("&#34;"); break;
                 case '\'': output.Append("&#39;"); break;
-                case '\\' or '`' or '*' or '_' or '[' or ']' or '#' or '|' or '~':
-                    output.Append("&#").Append((int)c).Append(';');
-                    break;
-                case '\n' or '\r' or '\u2028' or '\u2029':
-                    output.Append("<br>");
-                    break;
-                default:
-                    output.Append(c);
-                    break;
+                case '\n' or '\r' or '\u2028' or '\u2029': output.Append("<br>"); break;
+                default: output.Append("&#").Append((int)c).Append(';'); break;
             }
+            remaining = remaining[(index + 1)..];
         }
-        return output.ToString();
     }
 }

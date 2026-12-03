@@ -47,22 +47,31 @@ static class TextUtil
         return output.Append('"').ToString();
     }
 
-    /// <summary>Compares UTF-8 bytes with ASCII letters folded to upper case (non-ASCII is not folded).</summary>
+    /// <summary>
+    /// Orders strings as their UTF-8 bytes would sort with ASCII letters folded to upper case
+    /// (non-ASCII is not folded). UTF-8 byte order equals code-point order, so this walks runes
+    /// instead of allocating byte arrays on every comparison.
+    /// </summary>
     public static int AsciiFoldCompare(string? left, string? right)
     {
-        byte[] a = Encoding.UTF8.GetBytes(left ?? "");
-        byte[] b = Encoding.UTF8.GetBytes(right ?? "");
-        static int Fold(byte value) => value is >= (byte)'a' and <= (byte)'z' ? value - 32 : value;
-        int length = Math.Min(a.Length, b.Length);
-        for (int i = 0; i < length; i++)
+        StringRuneEnumerator a = (left ?? "").EnumerateRunes();
+        StringRuneEnumerator b = (right ?? "").EnumerateRunes();
+        while (true)
         {
-            int difference = Fold(a[i]) - Fold(b[i]);
+            bool hasA = a.MoveNext();
+            bool hasB = b.MoveNext();
+            if (!hasA || !hasB)
+            {
+                return hasA ? 1 : hasB ? -1 : 0;
+            }
+            int difference = Fold(a.Current.Value) - Fold(b.Current.Value);
             if (difference != 0)
             {
                 return difference;
             }
         }
-        return a.Length.CompareTo(b.Length);
+
+        static int Fold(int value) => value is >= 'a' and <= 'z' ? value - 32 : value;
     }
 
     /// <summary>Formats a time as RFC 3339 UTC with whole seconds.</summary>
